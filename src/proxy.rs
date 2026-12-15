@@ -159,6 +159,23 @@ pub fn redact(u: &url::Url) -> String {
     format!("{}://{user}{host}{port}", u.scheme())
 }
 
+/// Use rustls with post-quantum TLS 1.3 (`X25519MLKEM768`) and the Windows root
+/// certificate store, so connections don't stall on networks where Schannel's
+/// ClientHello times out.
+#[cfg(windows)]
+pub(crate) fn tls(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    static PROVIDER: std::sync::Once = std::sync::Once::new();
+    PROVIDER.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+    b.use_rustls_tls()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn tls(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    b
+}
+
 /// Route a client through the active proxy and DNS settings.
 pub fn apply(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     apply_with(b, active(), crate::dns::resolver())
@@ -195,7 +212,7 @@ fn build_for(n: u32) -> reqwest::Client {
         (1.., Some(mut p)) => {
             let _ = p.set_username(&format!("ytm-rs-{n}"));
             let _ = p.set_password(Some("x"));
-            reqwest::Proxy::all(p.as_str()).map_or_else(|_| apply(reqwest::Client::builder()), |p| reqwest::Client::builder().proxy(p))
+            reqwest::Proxy::all(p.as_str()).map_or_else(|_| apply(reqwest::Client::builder()), |p| tls(reqwest::Client::builder().proxy(p)))
         }
         _ => apply(reqwest::Client::builder()),
     };
@@ -242,6 +259,7 @@ pub async fn new_circuit(available: impl AsyncFn(&reqwest::Client) -> bool) -> b
 }
 
 fn apply_with(b: reqwest::ClientBuilder, s: &Setting, dns: Option<crate::dns::Resolver>) -> reqwest::ClientBuilder {
+    let b = tls(b);
     let b = match (s, s.resolve()) {
         // Outside Windows that's the environment, which reqwest reads by itself (NO_PROXY too).
         (Setting::System, _) if cfg!(not(windows)) => b,
@@ -683,5 +701,16 @@ mod tests {
         name.extend(b"example.com");
         name.extend([1, 187]);
         assert_eq!(socks5_connect("example.com", 443), name);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tls_uses_rustls_with_post_quantum_kx() {
+        tls(reqwest::Client::builder()).build().unwrap();
+        let provider = rustls::crypto::CryptoProvider::get_default().expect("default rustls crypto provider installed");
+        assert!(
+            provider.kx_groups.iter().any(|g| g.name() == rustls::NamedGroup::X25519MLKEM768),
+            "expected X25519MLKEM768 key exchange group in default provider"
+        );
     }
 }

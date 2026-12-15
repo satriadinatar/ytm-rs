@@ -248,7 +248,7 @@ pub struct Resolver(Arc<Inner>);
 
 impl Resolver {
     pub fn new(endpoint: Endpoint) -> anyhow::Result<Self> {
-        let mut b = reqwest::Client::builder()
+        let mut b = crate::proxy::tls(reqwest::Client::builder())
             .no_proxy()
             .connect_timeout(DOH_CONNECT_TIMEOUT)
             .timeout(DOH_TIMEOUT)
