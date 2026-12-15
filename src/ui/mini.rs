@@ -38,6 +38,12 @@ const UP_NEXT_ROWS: usize = 5;
 const UP_NEXT_ROW: f32 = 40.0;
 /// The list's height, with its 6 px margin above and below.
 const UP_NEXT_H: f32 = UP_NEXT_ROWS as f32 * UP_NEXT_ROW + 12.0;
+/// Strip lyrics drawer font size bounds (points) and anchor position so several lines
+/// fit comfortably in the compact drawer.
+const STRIP_LYRIC_SIZE_DEFAULT: f32 = 17.0;
+const STRIP_LYRIC_SIZE_MIN: f32 = 12.0;
+const STRIP_LYRIC_SIZE_MAX: f32 = 28.0;
+const STRIP_LYRIC_ANCHOR: f32 = 0.38;
 /// Kept above other windows until unpinned.
 const PINNED_BY_DEFAULT: bool = true;
 /// What the strip's × does.
@@ -543,6 +549,15 @@ pub enum Layout {
     Blank,
 }
 
+/// The panel open below the strip mini player, if any.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum StripDrawer {
+    #[default]
+    None,
+    UpNext,
+    Lyrics,
+}
+
 pub struct Mini {
     /// Activation behavior of the full macOS window, saved while showing the mini player.
     #[cfg(target_os = "macos")]
@@ -630,8 +645,10 @@ pub struct Mini {
     card: bool,
     /// The card opens upwards from the pill; else downwards. Chosen as it opens.
     up: bool,
-    /// The strip shows its Up next list below, the window grown for it.
-    up_next: bool,
+    /// The panel open below the strip (Up next or lyrics), the window grown for it.
+    drawer: StripDrawer,
+    /// Font size (points) used in the strip's lyrics drawer.
+    strip_lyric_size: f32,
     /// The monitor's work area as last seen while the strip showed, in points like the
     /// window's outer rectangle.
     work_area: Option<Rect>,
@@ -720,7 +737,12 @@ impl Mini {
             shape: None,
             card: false,
             up: true,
-            up_next: false,
+            drawer: StripDrawer::None,
+            strip_lyric_size: get("mini_strip_lyric_size")
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| !v.is_nan())
+                .unwrap_or(STRIP_LYRIC_SIZE_DEFAULT)
+                .clamp(STRIP_LYRIC_SIZE_MIN, STRIP_LYRIC_SIZE_MAX),
             work_area: None,
             up_next_lift: None,
             card_at: f64::NEG_INFINITY,
@@ -828,18 +850,31 @@ impl Mini {
         fits_up || !fits_down
     }
 
-    /// The strip's height now: with its Up next list while that's open. Every size asked
-    /// for the strip goes by it; its saved place keeps the strip's own height.
-    fn strip_h(&self) -> f32 {
-        mini_size().y + if self.up_next && !pill_active() && !video_active() { UP_NEXT_H } else { 0.0 }
+    fn drawer_open(&self) -> bool {
+        self.drawer != StripDrawer::None
     }
 
-    /// Show or hide the strip's Up next list, growing or shrinking the window for it. Near
-    /// the work area's bottom (the taskbar), the window moves up as far as the list needs,
-    /// and back down as it closes unless it's been moved meanwhile.
-    fn set_up_next(&mut self, ctx: &egui::Context, on: bool) {
-        let was = self.up_next;
-        self.up_next = on;
+    fn adjust_strip_lyric_size(&mut self, delta: f32) {
+        self.strip_lyric_size = (self.strip_lyric_size + delta).round().clamp(STRIP_LYRIC_SIZE_MIN, STRIP_LYRIC_SIZE_MAX);
+    }
+
+    /// The strip's height now: with its drawer (Up next or lyrics) while open. Every size
+    /// asked for the strip goes by it; its saved place keeps the strip's own height.
+    fn strip_h(&self) -> f32 {
+        mini_size().y + if self.drawer_open() && !pill_active() && !video_active() { UP_NEXT_H } else { 0.0 }
+    }
+
+    /// Show, switch, or hide the strip's drawer (Up next or lyrics), growing or shrinking
+    /// the window when opening or closing. Near the work area's bottom (the taskbar), the
+    /// window moves up as far as the drawer needs, and back down as it closes unless it's
+    /// been moved meanwhile.
+    fn set_drawer(&mut self, ctx: &egui::Context, next: StripDrawer) {
+        let was = self.drawer_open();
+        self.drawer = next;
+        let on = self.drawer_open();
+        if on == was {
+            return;
+        }
         let outer = ctx.input(|i| i.viewport().outer_rect);
         // Moved up before growing, and shrunk before moving down: never below the bottom.
         if on && !was {
@@ -864,6 +899,11 @@ impl Mini {
         }
     }
 
+    #[cfg(test)]
+    fn set_up_next(&mut self, ctx: &egui::Context, on: bool) {
+        self.set_drawer(ctx, if on { StripDrawer::UpNext } else { StripDrawer::None });
+    }
+
     /// The strip's place without the move Up next made for its list, while the window is
     /// still where that left it: the place to reopen at, and to save.
     fn unlifted(&self, ctx: &egui::Context, p: Place) -> Place {
@@ -885,6 +925,7 @@ impl Mini {
         storage.set_string("mini_cover_blur", self.cover_blur.to_string());
         storage.set_string("mini_cover_opacity", self.cover_opacity.to_string());
         storage.set_string("mini_pill_opacity", self.pill_opacity.to_string());
+        storage.set_string("mini_strip_lyric_size", self.strip_lyric_size.round().to_string());
         let strip_key = if pill_active() { "mini_pill_window" } else { "mini_window" };
         // The pill's own corner: the room around it in its window isn't part of its place.
         let strip = self.place.map(|p| if pill_active() { Place { y: p.y + (PILL_PAD * p.scale * p.zoom).round(), ..p } } else { p });
@@ -924,9 +965,14 @@ impl Mini {
         self.on || self.switch.is_some()
     }
 
-    /// Its lyrics button is on: the card's body, or the pill's line, is the lyrics.
+    /// Lyrics are showing in the mini player: the pill/card's lyrics mode, or the strip's
+    /// lyrics drawer.
     pub fn lyrics_on(&self) -> bool {
-        self.lyrics
+        if pill_now() {
+            self.lyrics
+        } else {
+            !video_active() && self.drawer == StripDrawer::Lyrics
+        }
     }
 
     /// Called every frame, as the full window's lyrics are: the card's and the pill's lyric
@@ -1058,8 +1104,8 @@ impl Mini {
         // The window's title follows (`App::sync_title`).
         let mut step = Step::Resize;
         self.card = false;
-        // The strip opens without its Up next list, at its usual height.
-        self.up_next = false;
+        // The strip opens without its drawer, at its usual height.
+        self.drawer = StripDrawer::None;
         if to_mini {
             self.was_maximized = ctx.input(|i| i.viewport().maximized == Some(true));
             if self.was_maximized {
@@ -1535,10 +1581,10 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     let scope = ui.scope_id();
     // By a key, not the label: the pin's changes, and its focus has to stay.
     let btn_id = move |key: &str| scope.with(("mini-btn", key));
-    let focused = ctx.memory(|m| m.focused()).is_some_and(|f| ["close", "full", "pin", "up-next"].iter().any(|k| btn_id(k) == f));
+    let focused = ctx.memory(|m| m.focused()).is_some_and(|f| ["close", "full", "pin", "up-next", "lyrics"].iter().any(|k| btn_id(k) == f));
     let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
     let reveal = theme::anim_bool(&ctx, "mini-btns", over || focused, 0.15);
-    let count = if own_close_button() { 4.0 } else { 3.0 };
+    let count = if own_close_button() { 5.0 } else { 4.0 };
 
     // Title and artists.
     let x0 = art.right() + 12.0;
@@ -1596,16 +1642,19 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     if top_btn(ui, if pinned { icon::PIN } else { icon::PIN_OFF }, "pin", if pinned { crate::tr!("ui-unpin-window") } else { crate::tr!("settings-keep-on-top") }, false, pinned) {
         app.mini.set_pinned(&ctx, !pinned);
     }
-    let up_next = app.mini.up_next;
+    let up_next = app.mini.drawer == StripDrawer::UpNext;
     if top_btn(ui, icon::LIST_MUSIC, "up-next", crate::tr!("ui-up-next"), false, up_next) {
-        app.mini.set_up_next(&ctx, !up_next);
+        app.mini.set_drawer(&ctx, if up_next { StripDrawer::None } else { StripDrawer::UpNext });
+    }
+    let lyrics = app.mini.drawer == StripDrawer::Lyrics;
+    if top_btn(ui, icon::MIC_VOCAL, "lyrics", crate::tr!("settings-lyrics"), false, lyrics) {
+        app.mini.set_drawer(&ctx, if lyrics { StripDrawer::None } else { StripDrawer::Lyrics });
     }
 
-    // One group, centred under the text: like, dislike, previous, play, next, volume.
+    // One group, centred under the text: like, dislike, previous, play, next, shuffle, volume.
     let cy = art.bottom() - 17.0;
     let show_dislike = app.rating_settings.player_button;
-    let gap = if show_dislike { 36.0 } else { 44.0 };
-    let cx = (x0 + x1) / 2.0 + if show_dislike { gap / 2.0 } else { 0.0 };
+    let (cx, gap) = strip_controls_layout(x0, x1, show_dislike);
     let enabled = track.is_some();
     let small = |ui: &mut Ui, c: Pos2, glyph: char, name: &str| -> bool {
         let b = Rect::from_center_size(c, Vec2::splat(34.0));
@@ -1657,9 +1706,25 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         }
     }
 
+    // Shuffle: toggle queue shuffle, with an active dot below when on.
+    let shuffled = app.queue.shuffled();
+    let spos = pos2(cx + 2.0 * gap, cy);
+    let sresp = ui.interact(Rect::from_center_size(spos, Vec2::splat(32.0)), ui.scope_id().with("mini-shuffle"), Sense::click());
+    let sresp = named(sresp, crate::tr!("ui-shuffle")).on_hover_text(crate::tr!("ui-shuffle")).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let sh = theme::anim_bool(&ctx, sresp.id.with("h"), sresp.hovered(), 0.15);
+    ui.painter().circle_filled(spos, 16.0, theme::glass(0.1 * sh));
+    let scolor = if shuffled { theme::text() } else { theme::lerp_color(theme::text_dim(), theme::text(), sh) };
+    icon_at(ui, spos, icon::SHUFFLE, 16.0, scolor);
+    if shuffled {
+        ui.painter().circle_filled(spos + vec2(0.0, 14.0), 2.0, app.accent_color());
+    }
+    if sresp.clicked() {
+        app.toggle_shuffle();
+    }
+
     // Volume: click to mute, scroll to change.
     let vol = app.audio.volume();
-    let vpos = pos2(cx + 2.0 * gap, cy);
+    let vpos = pos2(cx + 3.0 * gap, cy);
     let vresp = ui.interact(Rect::from_center_size(vpos, Vec2::splat(32.0)), ui.scope_id().with("mini-vol"), Sense::click());
     let pct = crate::tr!("player-volume-level", percent = (vol * 100.0).round());
     let vresp = named(vresp, crate::tr!("ui-mute")).on_hover_text(pct).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1678,8 +1743,121 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     }
 
     seek_line(app, ui, r, track.as_ref());
-    if app.mini.up_next && full.height() > r.height() {
-        up_next_list(app, ui, Rect::from_min_max(pos2(full.left(), r.bottom()), full.max));
+    if full.height() > r.height() {
+        let drawer_area = Rect::from_min_max(pos2(full.left(), r.bottom()), full.max);
+        match app.mini.drawer {
+            StripDrawer::UpNext => up_next_list(app, ui, drawer_area),
+            StripDrawer::Lyrics => strip_lyrics(app, ui, drawer_area, now),
+            StripDrawer::None => {}
+        }
+    }
+}
+
+/// Center of the play button and spacing between controls in the strip, keeping every
+/// button inside `[x0, x1]` even at `MIN_W`.
+fn strip_controls_layout(x0: f32, x1: f32, show_dislike: bool) -> (f32, f32) {
+    let left_slots = if show_dislike { 3.0 } else { 2.0 };
+    let right_slots = 3.0;
+    let total_gaps = left_slots + right_slots;
+    let edge_pad = 17.0;
+    let usable = (x1 - x0 - 2.0 * edge_pad).max(0.0);
+    let max_gap = if show_dislike { 38.0 } else { 42.0 };
+    let gap = (usable / total_gaps).min(max_gap);
+    let cx = (x0 + x1) / 2.0 + (left_slots - right_slots) * gap / 2.0;
+    (cx, gap)
+}
+
+/// The strip's lyrics drawer: synced lyrics use the karaoke renderer at the strip's
+/// compact font size (with multi-line fade and click-to-seek); unsynced lyrics show as
+/// scrollable plain text. Hovering reveals a compact `- / size / +` control in the corner.
+fn strip_lyrics(app: &mut App, ui: &mut Ui, area: Rect, now: f64) {
+    let size = app.mini.strip_lyric_size;
+    let padding = (size * 0.42).round().clamp(4.0, 12.0);
+    let plain = app.lyrics.as_ref().and_then(|(id, set)| {
+        let lyrics = app.lyric_prefs.choose(id, set).and_then(|p| set.get(p))?;
+        (lyrics.sync == crate::lyrics::Sync::None).then(|| (id.clone(), lyrics.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>()))
+    });
+    if let Some((id, lines)) = plain {
+        app.mini.lyric_h = 0.0;
+        let inner = area.shrink2(vec2(12.0, 8.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+        egui::ScrollArea::vertical()
+            .id_salt(("mini-strip-plain-lyrics", id))
+            .auto_shrink(false)
+            .show(&mut child, |ui| {
+                ui.spacing_mut().item_spacing.y = (padding * 0.6).round().max(2.0);
+                for line in &lines {
+                    if line.trim().is_empty() {
+                        ui.add_space(padding);
+                    } else {
+                        ui.add(egui::Label::new(egui::RichText::new(line).font(theme::regular(size)).color(theme::text())).wrap());
+                    }
+                }
+            });
+    } else {
+        card_lyrics(
+            app,
+            ui,
+            area.shrink2(vec2(6.0, 4.0)),
+            LyricLayout { open: 1.0, size: Some(size), padding: Some(padding), anchor: Some(STRIP_LYRIC_ANCHOR) },
+            now,
+        );
+    }
+
+    // Hover-revealed font size pill in the bottom-right corner (`−`, size/reset, `+`).
+    let ctx = ui.ctx().clone();
+    let scope = ui.scope_id();
+    let btn_id = move |k: &str| scope.with(("mini-lyric-size", k));
+    let focused = ctx.memory(|m| m.focused()).is_some_and(|f| ["dec", "reset", "inc"].iter().any(|k| btn_id(k) == f));
+    let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| area.contains(p));
+    let reveal = theme::anim_bool(&ctx, "mini-lyric-size-pill", over || focused, 0.15);
+    if reveal <= 0.01 {
+        return;
+    }
+    let pill = Rect::from_min_max(pos2(area.right() - 80.0, area.bottom() - 30.0), pos2(area.right() - 8.0, area.bottom() - 6.0));
+    let bg = theme::lerp_color(super::shell::base_color(app), if theme::light() { Color32::WHITE } else { Color32::BLACK }, 0.62);
+    ui.painter().rect_filled(pill, 12.0, bg.gamma_multiply(0.92 * reveal));
+    ui.painter().rect_stroke(pill, 12.0, egui::Stroke::new(1.0, theme::glass(0.16 * reveal)), egui::StrokeKind::Inside);
+
+    // Scrolling directly over the size pill adjusts the font size without scrolling lyrics.
+    if ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| pill.contains(p)) {
+        let scroll = super::autoscroll::wheel_y(ui);
+        if scroll != 0.0 {
+            app.mini.adjust_strip_lyric_size(if scroll > 0.0 { 1.0 } else { -1.0 });
+        }
+    }
+
+    let can_dec = size > STRIP_LYRIC_SIZE_MIN;
+    let can_inc = size < STRIP_LYRIC_SIZE_MAX;
+    let size_btn = |rect: Rect, key: &str, text: &str, name: &str, enabled: bool| -> bool {
+        let resp = ui.interact(rect, btn_id(key), Sense::click());
+        let resp = named(resp, name).on_hover_text(name);
+        let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+        let h = if enabled { theme::anim_bool(&ctx, resp.id.with("h"), resp.hovered() || resp.has_focus(), 0.12) } else { 0.0 };
+        if h > 0.0 {
+            ui.painter().rect_filled(rect.shrink(1.0), 10.0, theme::glass(0.14 * h * reveal));
+        }
+        let color = if !enabled {
+            theme::text_faint()
+        } else {
+            theme::lerp_color(theme::text_dim(), theme::text(), h)
+        };
+        let g = widgets::galley(ui, text, theme::semibold(11.5), color.gamma_multiply(reveal), rect.width());
+        ui.painter().galley(rect.center() - g.size() / 2.0, g, color.gamma_multiply(reveal));
+        resp.clicked() && enabled && (reveal > 0.5 || resp.has_focus())
+    };
+    let dec_r = Rect::from_min_size(pill.min, vec2(22.0, pill.height()));
+    let mid_r = Rect::from_min_size(pos2(dec_r.right(), pill.top()), vec2(28.0, pill.height()));
+    let inc_r = Rect::from_min_size(pos2(mid_r.right(), pill.top()), vec2(22.0, pill.height()));
+    if size_btn(dec_r, "dec", "−", crate::tr!("player-lyrics-smaller"), can_dec) {
+        app.mini.adjust_strip_lyric_size(-1.0);
+    }
+    let label = format!("{}", size.round() as i32);
+    if size_btn(mid_r, "reset", &label, crate::tr!("player-lyrics-reset-size"), (size - STRIP_LYRIC_SIZE_DEFAULT).abs() > 0.1) {
+        app.mini.strip_lyric_size = STRIP_LYRIC_SIZE_DEFAULT;
+    }
+    if size_btn(inc_r, "inc", "+", crate::tr!("player-lyrics-larger"), can_inc) {
+        app.mini.adjust_strip_lyric_size(1.0);
     }
 }
 
@@ -2177,9 +2355,17 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
     app.mini.pill_lyric_live = true;
 }
 
-/// The card's lyrics: the line being sung (and, with the chrome hidden, the lines around
-/// it), drawn by the same renderer Now playing uses so its word-by-word sweep is kept.
-fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
+#[derive(Clone, Copy)]
+struct LyricLayout {
+    open: f32,
+    size: Option<f32>,
+    padding: Option<f32>,
+    anchor: Option<f32>,
+}
+
+/// The card's or strip's lyrics: drawn by the same renderer Now playing uses so its
+/// word-by-word sweep is kept.
+fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, layout: LyricLayout, now: f64) {
     let message = |ui: &Ui, msg: &str| {
         let g = widgets::galley(ui, msg, theme::regular(13.0), theme::text_dim(), area.width() - 24.0);
         ui.painter().galley(area.center() - g.size() / 2.0, g, theme::text_dim());
@@ -2208,6 +2394,9 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
         app.theme_id.hash(&mut h);
         app.lyric_prefs.look.hash(&mut h);
         app.roman_only.hash(&mut h);
+        layout.size.map(f32::to_bits).hash(&mut h);
+        layout.padding.map(f32::to_bits).hash(&mut h);
+        layout.anchor.map(f32::to_bits).hash(&mut h);
         super::nowplaying::hash_roman(&roman, &mut h);
         h.finish()
     };
@@ -2229,7 +2418,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     // toward its edges like the normal player.
     let target_h = if app.mini.lyric_h > 0.0 { (app.mini.lyric_h + 12.0).min(area.height()) } else { 96.0_f32.min(area.height()) };
     let one_h = ui.ctx().animate_value_with_time(egui::Id::unique(("mini-lyric-band", key)), target_h, 0.2);
-    let band_h = egui::lerp(one_h..=area.height(), open.clamp(0.0, 1.0));
+    let band_h = egui::lerp(one_h..=area.height(), layout.open.clamp(0.0, 1.0));
     let band = Rect::from_center_size(area.center(), vec2(area.width(), band_h));
     let mut line_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
     line_ui.set_clip_rect(band.intersect(area));
@@ -2247,12 +2436,12 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
         accent: app.accent_color(),
         centered: true,
         own: super::karaoke::Own {
-            scale: app.lyric_prefs.text_scale,
+            scale: if layout.size.is_some() { 1.0 } else { app.lyric_prefs.text_scale },
             weight: app.lyric_prefs.weight,
             deco_scale: app.lyric_prefs.deco_scale,
-            size: None,
-            anchor: None,
-            padding: None,
+            size: layout.size,
+            anchor: layout.anchor,
+            padding: layout.padding,
             // The card goes light in light mode: its lyrics go black to stay readable.
             ink: theme::light().then_some(Color32::BLACK),
             follow: false,
@@ -2407,7 +2596,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
         let area_top = egui::lerp(top + HEADER_H..=top + 12.0, 1.0 - chrome);
         let area_bottom = egui::lerp(bar.top() - 8.0..=cr.bottom() - 12.0, 1.0 - chrome);
         let area = Rect::from_min_max(pos2(l, area_top), pos2(cr.right() - 38.0, area_bottom));
-        card_lyrics(app, ui, area, open, now);
+        card_lyrics(app, ui, area, LyricLayout { open, size: None, padding: None, anchor: None }, now);
         // The same capsule as the collapsed pill, sliding out the bottom of the card.
         if chrome > 0.001 {
             let bar = bar.translate(vec2(0.0, (1.0 - chrome) * (bar.height() + 16.0)));
@@ -3247,7 +3436,69 @@ mod tests {
         assert_eq!(heights(&mut mini, false), [SIZE.y; 3]);
         mini.set_up_next(&ctx, true);
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| mini.toggle(ui.ctx(), 0.0, false));
-        assert!(!mini.up_next);
+        assert_eq!(mini.drawer, StripDrawer::None);
+    }
+
+    #[test]
+    fn lyrics_drawer_grows_strip_switches_smoothly_with_up_next_and_reports_lyrics_on() {
+        let ctx = egui::Context::default();
+        let mut mini = Mini::load(|_: &str| None);
+        assert!(!mini.lyrics_on());
+        let set = |mini: &mut Mini, next: StripDrawer| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| mini.set_drawer(ui.ctx(), next));
+            out.textures_delta.clear();
+            out.viewport_output
+                .values()
+                .flat_map(|v| &v.commands)
+                .filter_map(|c| match c {
+                    ViewportCommand::MinInnerSize(s) | ViewportCommand::MaxInnerSize(s) | ViewportCommand::InnerSize(s) => Some(s.y),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(set(&mut mini, StripDrawer::Lyrics), [SIZE.y + UP_NEXT_H; 3]);
+        assert!(mini.lyrics_on());
+        // Switching directly between Lyrics and Up next keeps the window height untouched.
+        assert_eq!(set(&mut mini, StripDrawer::UpNext), Vec::<f32>::new());
+        assert!(!mini.lyrics_on());
+        assert_eq!(set(&mut mini, StripDrawer::Lyrics), Vec::<f32>::new());
+        assert!(mini.lyrics_on());
+        assert_eq!(set(&mut mini, StripDrawer::None), [SIZE.y; 3]);
+        assert!(!mini.lyrics_on());
+    }
+
+    #[test]
+    fn strip_lyric_size_clamps_and_persists() {
+        let mut mini = Mini::load(|_: &str| None);
+        assert_eq!(mini.strip_lyric_size, STRIP_LYRIC_SIZE_DEFAULT);
+        mini.adjust_strip_lyric_size(-100.0);
+        assert_eq!(mini.strip_lyric_size, STRIP_LYRIC_SIZE_MIN);
+        mini.adjust_strip_lyric_size(100.0);
+        assert_eq!(mini.strip_lyric_size, STRIP_LYRIC_SIZE_MAX);
+        mini.adjust_strip_lyric_size(-3.0);
+        assert_eq!(mini.strip_lyric_size, STRIP_LYRIC_SIZE_MAX - 3.0);
+        let reloaded = Mini::load(|k| (k == "mini_strip_lyric_size").then(|| "15".into()));
+        assert_eq!(reloaded.strip_lyric_size, 15.0);
+        let clamped = Mini::load(|k| (k == "mini_strip_lyric_size").then(|| "99".into()));
+        assert_eq!(clamped.strip_lyric_size, STRIP_LYRIC_SIZE_MAX);
+    }
+
+    #[test]
+    fn strip_controls_fit_within_strip_width_with_shuffle() {
+        for width in [MIN_W, SIZE.x, MAX_W] {
+            let art_right = 12.0 + (SIZE.y - 24.0 - 4.0);
+            let x0 = art_right + 12.0;
+            let x1 = width - 10.0;
+            for show_dislike in [false, true] {
+                let (cx, gap) = strip_controls_layout(x0, x1, show_dislike);
+                let left_slots = if show_dislike { 3.0 } else { 2.0 };
+                let leftmost = cx - left_slots * gap;
+                let rightmost = cx + 3.0 * gap;
+                assert!(leftmost >= x0 + 16.5, "leftmost {leftmost} clipped at width {width} (dislike={show_dislike})");
+                assert!(rightmost <= x1 - 16.5, "rightmost {rightmost} clipped at width {width} (dislike={show_dislike})");
+                assert!(gap >= 29.0, "gap {gap} too tight at width {width} (dislike={show_dislike})");
+            }
+        }
     }
 
     /// A frame's input with the window at `outer` (points, the scale 1) and its inside
@@ -3353,7 +3604,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut mini = Mini::load(|_: &str| None);
         let tall = SIZE.y + UP_NEXT_H;
-        (mini.on, mini.up_next) = (true, true);
+        (mini.on, mini.drawer) = (true, StripDrawer::UpNext);
         mini.place = Some(Place { x: 100.0, y: 100.0, w: SIZE.x, h: SIZE.y, scale: 1.0, zoom: 1.0 });
         // Its limits were last sent at another scale.
         mini.limits_scale = Some(2.0);
@@ -3377,7 +3628,7 @@ mod tests {
         assert_eq!(saved.h, SIZE.y);
         // Closed, the strip's own height again.
         assert_eq!(mini.strip_h(), tall);
-        mini.up_next = false;
+        mini.drawer = StripDrawer::None;
         assert_eq!(mini.strip_h(), SIZE.y);
     }
 

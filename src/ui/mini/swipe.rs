@@ -140,10 +140,10 @@ impl super::Mini {
         self.swipe.filter(&mut raw.events, raw.time.unwrap_or_default(), pointer, bounds);
     }
 
-    /// Where a swipe can start: the strip, not its Up next list, which scrolls instead
-    /// (the whole gesture, its momentum too).
+    /// Where a swipe can start: the strip, not its open drawer (Up next or lyrics), which
+    /// scrolls instead (the whole gesture, its momentum too).
     pub(super) fn swipe_bounds(&self, window: Rect) -> Rect {
-        if self.up_next && !super::pill_now() && !super::video_active() {
+        if self.drawer_open() && !super::pill_now() && !super::video_active() {
             Rect::from_min_size(window.min, vec2(window.width(), window.height().min(super::SIZE.y)))
         } else {
             window
@@ -327,7 +327,7 @@ mod tests {
         let mut mini = super::super::Mini::load(|_: &str| None);
         let window = Rect::from_min_size(Pos2::ZERO, vec2(400.0, super::super::SIZE.y + super::super::UP_NEXT_H));
         assert_eq!(mini.swipe_bounds(window), window);
-        mini.up_next = true;
+        mini.drawer = super::super::StripDrawer::UpNext;
         let bounds = mini.swipe_bounds(window);
         assert_eq!(bounds, Rect::from_min_size(Pos2::ZERO, vec2(400.0, super::super::SIZE.y)));
         let mut swipe = Swipe::default();
