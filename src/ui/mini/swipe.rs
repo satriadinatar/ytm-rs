@@ -144,7 +144,12 @@ impl super::Mini {
     /// scrolls instead (the whole gesture, its momentum too).
     pub(super) fn swipe_bounds(&self, window: Rect) -> Rect {
         if self.drawer_open() && !super::pill_now() && !super::video_active() {
-            Rect::from_min_size(window.min, vec2(window.width(), window.height().min(super::SIZE.y)))
+            let h = window.height().min(super::SIZE.y);
+            if self.drawer_up {
+                Rect::from_min_max(egui::pos2(window.left(), window.bottom() - h), window.max)
+            } else {
+                Rect::from_min_size(window.min, vec2(window.width(), h))
+            }
         } else {
             window
         }

@@ -38,6 +38,9 @@ const UP_NEXT_ROWS: usize = 5;
 const UP_NEXT_ROW: f32 = 40.0;
 /// The list's height, with its 6 px margin above and below.
 const UP_NEXT_H: f32 = UP_NEXT_ROWS as f32 * UP_NEXT_ROW + 12.0;
+/// Vertical resize bounds (points) for the strip's open drawer (Up next or lyrics).
+const DRAWER_MIN_H: f32 = 88.0;
+const DRAWER_MAX_H: f32 = 520.0;
 /// Strip lyrics drawer font size bounds (points) and anchor position so several lines
 /// fit comfortably in the compact drawer.
 const STRIP_LYRIC_SIZE_DEFAULT: f32 = 17.0;
@@ -645,8 +648,12 @@ pub struct Mini {
     card: bool,
     /// The card opens upwards from the pill; else downwards. Chosen as it opens.
     up: bool,
-    /// The panel open below the strip (Up next or lyrics), the window grown for it.
+    /// The panel open below or above the strip (Up next or lyrics), the window grown for it.
     drawer: StripDrawer,
+    /// True when the strip's drawer opens above the strip (strip stays anchored at the bottom).
+    drawer_up: bool,
+    /// Height (points) of the strip's drawer, updated when the user resizes it vertically.
+    strip_drawer_h: f32,
     /// Font size (points) used in the strip's lyrics drawer.
     strip_lyric_size: f32,
     /// The monitor's work area as last seen while the strip showed, in points like the
@@ -738,6 +745,12 @@ impl Mini {
             card: false,
             up: true,
             drawer: StripDrawer::None,
+            drawer_up: false,
+            strip_drawer_h: get("mini_strip_drawer_h")
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| !v.is_nan())
+                .unwrap_or(UP_NEXT_H)
+                .clamp(DRAWER_MIN_H, DRAWER_MAX_H),
             strip_lyric_size: get("mini_strip_lyric_size")
                 .and_then(|v| v.parse::<f32>().ok())
                 .filter(|v| !v.is_nan())
@@ -850,7 +863,7 @@ impl Mini {
         fits_up || !fits_down
     }
 
-    fn drawer_open(&self) -> bool {
+    pub(super) fn drawer_open(&self) -> bool {
         self.drawer != StripDrawer::None
     }
 
@@ -861,13 +874,13 @@ impl Mini {
     /// The strip's height now: with its drawer (Up next or lyrics) while open. Every size
     /// asked for the strip goes by it; its saved place keeps the strip's own height.
     fn strip_h(&self) -> f32 {
-        mini_size().y + if self.drawer_open() && !pill_active() && !video_active() { UP_NEXT_H } else { 0.0 }
+        mini_size().y + if self.drawer_open() && !pill_active() && !video_active() { self.strip_drawer_h } else { 0.0 }
     }
 
     /// Show, switch, or hide the strip's drawer (Up next or lyrics), growing or shrinking
-    /// the window when opening or closing. Near the work area's bottom (the taskbar), the
-    /// window moves up as far as the drawer needs, and back down as it closes unless it's
-    /// been moved meanwhile.
+    /// the window when opening or closing. In the lower half of the work area (or when only
+    /// above has room), the drawer opens above the strip so the strip stays anchored at the
+    /// bottom and never floats when closed (even after resizing the drawer).
     fn set_drawer(&mut self, ctx: &egui::Context, next: StripDrawer) {
         let was = self.drawer_open();
         self.drawer = next;
@@ -876,21 +889,37 @@ impl Mini {
             return;
         }
         let outer = ctx.input(|i| i.viewport().outer_rect);
-        // Moved up before growing, and shrunk before moving down: never below the bottom.
+        let cur_h = ctx.content_rect().height();
         if on && !was {
             self.up_next_lift = None;
+            self.drawer_up = outer
+                .zip(self.work_area)
+                .is_some_and(|(o, area)| strip_opens_up(o, self.strip_drawer_h, area));
             if let (Some(outer), Some(area)) = (outer, self.work_area) {
-                let lift = lift_for(outer, UP_NEXT_H, area);
-                if lift > 0.0 {
-                    let to = outer.min - vec2(0.0, lift);
-                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(to));
-                    self.up_next_lift = Some((lift, to));
+                if self.drawer_up {
+                    let top = (outer.min.y - self.strip_drawer_h).max(area.top());
+                    if (outer.min.y - top).abs() > 0.5 {
+                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(outer.min.x, top)));
+                    }
+                } else {
+                    let lift = lift_for(outer, self.strip_drawer_h, area);
+                    if lift > 0.0 {
+                        let to = outer.min - vec2(0.0, lift);
+                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(to));
+                        self.up_next_lift = Some((lift, to));
+                    }
                 }
             }
         }
+        let was_up = !on && std::mem::take(&mut self.drawer_up);
         self.limits(ctx, true);
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(ctx.content_rect().width(), self.strip_h())));
-        if !on
+        if was_up {
+            if let Some(outer) = outer {
+                let drop_y = if cur_h > SIZE.y + 0.5 { cur_h - SIZE.y } else { self.strip_drawer_h };
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(outer.min.x, outer.min.y + drop_y)));
+            }
+        } else if !on
             && let Some((lift, at)) = self.up_next_lift.take()
             && let Some(outer) = outer
             && !moved_since(at, outer.min)
@@ -904,9 +933,13 @@ impl Mini {
         self.set_drawer(ctx, if on { StripDrawer::UpNext } else { StripDrawer::None });
     }
 
-    /// The strip's place without the move Up next made for its list, while the window is
-    /// still where that left it: the place to reopen at, and to save.
+    /// The strip's own collapsed place while its drawer is open above or lifted from the
+    /// taskbar: the place to reopen at, and to save.
     fn unlifted(&self, ctx: &egui::Context, p: Place) -> Place {
+        if self.drawer_open() && self.drawer_up {
+            let offset = (ctx.content_rect().height() - SIZE.y).max(0.0);
+            return Place { y: p.y + (offset * ctx.pixels_per_point()).round(), ..p };
+        }
         match (self.up_next_lift, ctx.input(|i| i.viewport().outer_rect)) {
             (Some((lift, at)), Some(outer)) if !moved_since(at, outer.min) => Place { y: p.y + (lift * ctx.pixels_per_point()).round(), ..p },
             _ => p,
@@ -925,6 +958,7 @@ impl Mini {
         storage.set_string("mini_cover_blur", self.cover_blur.to_string());
         storage.set_string("mini_cover_opacity", self.cover_opacity.to_string());
         storage.set_string("mini_pill_opacity", self.pill_opacity.to_string());
+        storage.set_string("mini_strip_drawer_h", self.strip_drawer_h.round().to_string());
         storage.set_string("mini_strip_lyric_size", self.strip_lyric_size.round().to_string());
         let strip_key = if pill_active() { "mini_pill_window" } else { "mini_window" };
         // The pill's own corner: the room around it in its window isn't part of its place.
@@ -1106,6 +1140,7 @@ impl Mini {
         self.card = false;
         // The strip opens without its drawer, at its usual height.
         self.drawer = StripDrawer::None;
+        self.drawer_up = false;
         if to_mini {
             self.was_maximized = ctx.input(|i| i.viewport().maximized == Some(true));
             if self.was_maximized {
@@ -1261,6 +1296,9 @@ impl Mini {
             && !maximized
             && let Some(p) = Place::current(ctx).filter(|p| p.w >= width_limits().0 - 1.0)
         {
+            if self.drawer_open() && !pill_active() && !video_active() && p.h >= SIZE.y + DRAWER_MIN_H - 1.0 {
+                self.strip_drawer_h = (p.h - SIZE.y).clamp(DRAWER_MIN_H, DRAWER_MAX_H);
+            }
             let p = self.unlifted(ctx, clamp_size(p));
             self.set_place(p);
         }
@@ -1517,9 +1555,15 @@ impl Mini {
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(VIDEO_MIN));
             ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(VIDEO_MAX));
         } else if mini {
-            let ((min, max), h) = (width_limits(), self.strip_h());
-            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(min, h)));
-            ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(vec2(max, h)));
+            let (min_w, max_w) = width_limits();
+            if self.drawer_open() && !pill_active() && !video_active() {
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(min_w, SIZE.y + DRAWER_MIN_H)));
+                ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(vec2(max_w, SIZE.y + DRAWER_MAX_H)));
+            } else {
+                let h = self.strip_h();
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(min_w, h)));
+                ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(vec2(max_w, h)));
+            }
         } else {
             ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(Vec2::INFINITY));
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::from(crate::MIN_SIZE)));
@@ -1552,13 +1596,33 @@ fn display_text<'a>(track: Option<&'a crate::model::Track>, buf: &'a mut String)
 pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     let ctx = ui.ctx().clone();
     let full = ctx.content_rect();
-    // The strip keeps its height; an open Up next list sits below it.
-    let r = Rect::from_min_size(full.min, vec2(full.width(), full.height().min(SIZE.y)));
+    // The strip keeps its height; an open drawer sits above it near the bottom of the
+    // screen (anchoring the strip in place) or below it near the top.
+    let strip_h = full.height().min(SIZE.y);
+    let drawer_showing = app.mini.drawer_open() && full.height() > SIZE.y + 1.0;
+    let (r, drawer_area) = if drawer_showing && app.mini.drawer_up {
+        let split = full.bottom() - strip_h;
+        (
+            Rect::from_min_max(pos2(full.left(), split), full.max),
+            Some(Rect::from_min_max(full.min, pos2(full.right(), split))),
+        )
+    } else if drawer_showing {
+        let split = full.top() + strip_h;
+        (
+            Rect::from_min_max(full.min, pos2(full.right(), split)),
+            Some(Rect::from_min_max(pos2(full.left(), split), full.max)),
+        )
+    } else {
+        (Rect::from_min_size(full.min, vec2(full.width(), strip_h)), None)
+    };
     // Its background moves the window; a double-click goes back to the full window.
     if titlebar::drag_strip(ui, r, "mini").double_clicked() {
         app.actions.push(Action::Mini(false));
     }
     ui.painter().rect_filled(full, 0.0, theme::panel(0.18));
+    if drawer_showing && app.mini.drawer_up {
+        ui.painter().line_segment([pos2(r.left(), r.top()), pos2(r.right(), r.top())], egui::Stroke::new(1.0, theme::glass(0.10)));
+    }
 
     let track = app.current().cloned();
     let pad = 12.0;
@@ -1743,14 +1807,21 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     }
 
     seek_line(app, ui, r, track.as_ref());
-    if full.height() > r.height() {
-        let drawer_area = Rect::from_min_max(pos2(full.left(), r.bottom()), full.max);
+    if let Some(drawer_area) = drawer_area {
         match app.mini.drawer {
             StripDrawer::UpNext => up_next_list(app, ui, drawer_area),
             StripDrawer::Lyrics => strip_lyrics(app, ui, drawer_area, now),
             StripDrawer::None => {}
         }
     }
+}
+
+/// Whether the strip's drawer should open above the strip (anchoring the strip at the
+/// bottom) rather than below it.
+fn strip_opens_up(outer: Rect, drawer_h: f32, area: Rect) -> bool {
+    let room_below = area.bottom() - outer.bottom();
+    let room_above = outer.top() - area.top();
+    outer.center().y >= area.center().y || (room_below < drawer_h && room_above >= room_below)
 }
 
 /// Center of the play button and spacing between controls in the strip, keeping every
@@ -3432,7 +3503,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(heights(&mut mini, true), [SIZE.y + UP_NEXT_H; 3]);
+        assert_eq!(heights(&mut mini, true), [SIZE.y + DRAWER_MIN_H, SIZE.y + DRAWER_MAX_H, SIZE.y + UP_NEXT_H]);
         assert_eq!(heights(&mut mini, false), [SIZE.y; 3]);
         mini.set_up_next(&ctx, true);
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| mini.toggle(ui.ctx(), 0.0, false));
@@ -3456,7 +3527,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(set(&mut mini, StripDrawer::Lyrics), [SIZE.y + UP_NEXT_H; 3]);
+        assert_eq!(set(&mut mini, StripDrawer::Lyrics), [SIZE.y + DRAWER_MIN_H, SIZE.y + DRAWER_MAX_H, SIZE.y + UP_NEXT_H]);
         assert!(mini.lyrics_on());
         // Switching directly between Lyrics and Up next keeps the window height untouched.
         assert_eq!(set(&mut mini, StripDrawer::UpNext), Vec::<f32>::new());
@@ -3465,6 +3536,28 @@ mod tests {
         assert!(mini.lyrics_on());
         assert_eq!(set(&mut mini, StripDrawer::None), [SIZE.y; 3]);
         assert!(!mini.lyrics_on());
+    }
+
+    #[test]
+    fn strip_drawer_height_remembers_vertical_resize_and_persists() {
+        let ctx = egui::Context::default();
+        let mut mini = Mini::load(|_: &str| None);
+        assert_eq!(mini.strip_drawer_h, UP_NEXT_H);
+        (mini.on, mini.drawer) = (true, StripDrawer::Lyrics);
+        // Simulate dragging the bottom edge down to a taller drawer height (340 px).
+        let outer = Rect::from_min_size(pos2(100.0, 100.0), vec2(SIZE.x, SIZE.y + 340.0));
+        let mut out = ctx.run_ui(at(outer, outer.size()), |ui| mini.tick(ui.ctx(), 0.0, false));
+        out.textures_delta.clear();
+        assert_eq!(mini.strip_drawer_h, 340.0);
+        assert_eq!(mini.strip_h(), SIZE.y + 340.0);
+        // Saved place still keeps the collapsed strip height, while drawer height persists.
+        assert_eq!(mini.place.map(|p| p.h), Some(SIZE.y));
+        let reloaded = Mini::load(|k| (k == "mini_strip_drawer_h").then(|| "340".into()));
+        assert_eq!(reloaded.strip_drawer_h, 340.0);
+        let clamped_low = Mini::load(|k| (k == "mini_strip_drawer_h").then(|| "10".into()));
+        assert_eq!(clamped_low.strip_drawer_h, DRAWER_MIN_H);
+        let clamped_high = Mini::load(|k| (k == "mini_strip_drawer_h").then(|| "9999".into()));
+        assert_eq!(clamped_high.strip_drawer_h, DRAWER_MAX_H);
     }
 
     #[test]
@@ -3541,14 +3634,15 @@ mod tests {
         assert_eq!(lift_for(corner.translate(vec2(0.0, 40.0)), UP_NEXT_H, area), UP_NEXT_H + 24.0);
     }
 
-    /// Opened by the taskbar, the list moves the window up; closing it moves it back down,
-    /// unless it was moved meanwhile, and the place kept is the one from before.
+    /// Opened near the bottom of the screen, the drawer opens above the strip so the strip
+    /// stays anchored in place—even after resizing the drawer or moving the window. Near the
+    /// top of the screen, it opens below without moving.
     #[test]
     fn up_next_by_the_taskbar_moves_back_unless_dragged() {
         let ctx = egui::Context::default();
+        let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0, 1040.0));
         let corner = Rect::from_min_size(pos2(1504.0, 912.0), SIZE);
-        let lift = UP_NEXT_H - 16.0;
-        let lifted = corner.translate(vec2(0.0, -lift));
+        let opened_top = pos2(corner.min.x, corner.min.y - UP_NEXT_H);
         let open = |mini: &mut Mini, outer: Rect, on: bool| {
             let inner = outer.size();
             let mut out = ctx.run_ui(at(outer, inner), |ui| mini.set_up_next(ui.ctx(), on));
@@ -3556,31 +3650,31 @@ mod tests {
             moves(&out)
         };
         let mut mini = Mini::load(|_: &str| None);
-        mini.work_area = Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0, 1040.0)));
-        assert_eq!(open(&mut mini, corner, true), [lifted.min]);
-        assert_eq!(mini.up_next_lift, Some((lift, lifted.min)));
-        // Saved meanwhile, it's the place from before the list opened.
-        let grown = Rect::from_min_size(lifted.min, SIZE + vec2(0.0, UP_NEXT_H));
-        let _ = ctx.run_ui(at(grown, grown.size()), |ui| {
-            let p = Place { x: lifted.min.x, y: lifted.min.y, w: SIZE.x, h: SIZE.y, scale: 1.0, zoom: 1.0 };
+        mini.work_area = Some(area);
+        // Near the bottom: drawer grows upward above the strip; strip bottom stays put.
+        assert_eq!(open(&mut mini, corner, true), [opened_top]);
+        assert!(mini.drawer_up);
+        let grown = Rect::from_min_size(opened_top, SIZE + vec2(0.0, UP_NEXT_H));
+        // Saved meanwhile, unlifted reports the strip's own position at the bottom.
+        let mut out = ctx.run_ui(at(grown, grown.size()), |ui| {
+            let p = Place { x: opened_top.x, y: opened_top.y, w: SIZE.x, h: SIZE.y, scale: 1.0, zoom: 1.0 };
             assert_eq!(mini.unlifted(ui.ctx(), p).y, corner.min.y);
         });
-        assert_eq!(open(&mut mini, grown, false), [corner.min]);
-        assert_eq!(mini.up_next_lift, None);
+        out.textures_delta.clear();
+        // Resizing the top edge taller and then closing keeps the strip anchored at corner.min.
+        let taller = Rect::from_min_size(pos2(corner.min.x, corner.min.y - 340.0), SIZE + vec2(0.0, 340.0));
+        assert_eq!(open(&mut mini, taller, false), [corner.min]);
+        assert!(!mini.drawer_up);
 
-        // Dragged while open: it stays where it was put, and that's its place.
-        assert_eq!(open(&mut mini, corner, true), [lifted.min]);
+        // Dragged elsewhere while open above: closing keeps the strip right where the strip sat.
+        assert_eq!(open(&mut mini, corner, true), [opened_top]);
         let dragged = Rect::from_min_size(pos2(800.0, 400.0), grown.size());
-        let _ = ctx.run_ui(at(dragged, dragged.size()), |ui| {
-            let p = Place { x: 800.0, y: 400.0, w: SIZE.x, h: SIZE.y, scale: 1.0, zoom: 1.0 };
-            assert_eq!(mini.unlifted(ui.ctx(), p), p);
-        });
-        assert_eq!(open(&mut mini, dragged, false), []);
-        assert_eq!(mini.up_next_lift, None);
+        assert_eq!(open(&mut mini, dragged, false), [pos2(800.0, 400.0 + UP_NEXT_H)]);
 
-        // With room below, it never moves.
-        let high = corner.translate(vec2(0.0, -500.0));
+        // Near the top of the screen: drawer opens below without moving the window.
+        let high = Rect::from_min_size(pos2(1504.0, 40.0), SIZE);
         assert_eq!(open(&mut mini, high, true), []);
+        assert!(!mini.drawer_up);
         assert_eq!(open(&mut mini, Rect::from_min_size(high.min, grown.size()), false), []);
     }
 
@@ -3620,7 +3714,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(heights, [tall; 3]);
+        assert_eq!(heights, [SIZE.y + DRAWER_MIN_H, SIZE.y + DRAWER_MAX_H, tall]);
         assert_eq!(mini.place.map(|p| p.h), Some(SIZE.y));
         let mut store = Store(Default::default());
         mini.save(&mut store);

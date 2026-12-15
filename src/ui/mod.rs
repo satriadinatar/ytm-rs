@@ -2770,7 +2770,11 @@ impl eframe::App for App {
             shell::background(self, ui, screen, now);
             if layout == mini::Layout::Mini {
                 mini::strip(self, ui, now);
-                titlebar::resize_sides(&ctx);
+                if self.mini.drawer_open() {
+                    titlebar::resize_edges(&ctx);
+                } else {
+                    titlebar::resize_sides(&ctx);
+                }
                 // "Sign in to like songs" and such: shown here too, not timed out unseen.
                 shell::toast(self, &ctx);
                 self.mini.fade_in(&ctx, now, shell::base_color(self));
