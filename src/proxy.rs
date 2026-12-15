@@ -160,15 +160,34 @@ pub fn redact(u: &url::Url) -> String {
 }
 
 /// Use rustls with post-quantum TLS 1.3 (`X25519MLKEM768`) and the Windows root
-/// certificate store, so connections don't stall on networks where Schannel's
-/// ClientHello times out.
+/// certificate store, with session resumption disabled so cached `kx_hint` values from
+/// classical servers never downgrade subsequent connections to a single-segment ClientHello.
+#[cfg(windows)]
+fn windows_tls_config() -> rustls::ClientConfig {
+    static CONFIG: OnceLock<rustls::ClientConfig> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let _ = rustls::crypto::CryptoProvider::install_default((*provider).clone());
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in rustls_native_certs::load_native_certs().certs {
+                let _ = roots.add(cert);
+            }
+            let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("valid default TLS protocol versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            cfg.resumption = rustls::client::Resumption::disabled();
+            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            cfg
+        })
+        .clone()
+}
+
 #[cfg(windows)]
 pub(crate) fn tls(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-    static PROVIDER: std::sync::Once = std::sync::Once::new();
-    PROVIDER.call_once(|| {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    });
-    b.use_rustls_tls()
+    b.use_preconfigured_tls(windows_tls_config())
 }
 
 #[cfg(not(windows))]
@@ -706,11 +725,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_tls_uses_rustls_with_post_quantum_kx() {
-        tls(reqwest::Client::builder()).build().unwrap();
-        let provider = rustls::crypto::CryptoProvider::get_default().expect("default rustls crypto provider installed");
+        let cfg = windows_tls_config();
         assert!(
-            provider.kx_groups.iter().any(|g| g.name() == rustls::NamedGroup::X25519MLKEM768),
-            "expected X25519MLKEM768 key exchange group in default provider"
+            cfg.crypto_provider().kx_groups.iter().any(|g| g.name() == rustls::NamedGroup::X25519MLKEM768),
+            "expected X25519MLKEM768 key exchange group in Windows rustls config"
         );
+        tls(reqwest::Client::builder()).build().unwrap();
     }
 }

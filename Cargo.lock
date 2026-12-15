@@ -8331,6 +8331,7 @@ dependencies = [
  "rquickjs",
  "rubato",
  "rustls",
+ "rustls-native-certs",
  "rusty-opus",
  "serde",
  "serde_json",
