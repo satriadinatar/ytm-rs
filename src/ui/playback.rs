@@ -1379,6 +1379,25 @@ impl App {
         self.top_up();
         self.prefetch_next();
     }
+
+    /// Cycle shuffle through Off -> Shuffle -> Smart shuffle -> Off.
+    pub(super) fn cycle_shuffle(&mut self) {
+        if self.jam.guest() {
+            return self.toast(crate::tr!("jam-host-only-shuffle"));
+        }
+        if !self.queue.shuffled() {
+            self.smart_shuffle = false;
+            self.toggle_shuffle();
+        } else if !self.smart_shuffle {
+            self.smart_shuffle = true;
+            self.smart_mix();
+            self.prefetch_next();
+        } else {
+            self.smart_shuffle = false;
+            self.queue.drop_mixed();
+            self.toggle_shuffle();
+        }
+    }
 }
 
 /// `at` moved by `ms`, not before the start.

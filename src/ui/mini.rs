@@ -1138,6 +1138,18 @@ impl Mini {
         // The window's title follows (`App::sync_title`).
         let mut step = Step::Resize;
         self.card = false;
+        // Preserve the bottom-anchored strip position when leaving mini player with the
+        // drawer open above, so `resize()` saves the strip's own y instead of the drawer's top.
+        if !to_mini
+            && self.drawer_open()
+            && self.drawer_up
+            && let Some(outer) = ctx.input(|i| i.viewport().outer_rect)
+        {
+            let offset = (ctx.content_rect().height() - SIZE.y).max(0.0);
+            if offset > 0.0 {
+                self.up_next_lift = Some((offset, outer.min));
+            }
+        }
         // The strip opens without its drawer, at its usual height.
         self.drawer = StripDrawer::None;
         self.drawer_up = false;
@@ -1770,20 +1782,37 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         }
     }
 
-    // Shuffle: toggle queue shuffle, with an active dot below when on.
+    // Shuffle: cycle Off -> Shuffle -> Smart shuffle -> Off, with a sparkle badge in Smart mode.
     let shuffled = app.queue.shuffled();
+    let smart = shuffled && app.smart_shuffle;
     let spos = pos2(cx + 2.0 * gap, cy);
     let sresp = ui.interact(Rect::from_center_size(spos, Vec2::splat(32.0)), ui.scope_id().with("mini-shuffle"), Sense::click());
-    let sresp = named(sresp, crate::tr!("ui-shuffle")).on_hover_text(crate::tr!("ui-shuffle")).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let slabel = if smart {
+        crate::tr!("settings-smart-shuffle")
+    } else if shuffled {
+        crate::tr!("player-shuffle-on")
+    } else {
+        crate::tr!("player-shuffle-off")
+    };
+    let sresp = named(sresp, slabel).on_hover_text(slabel).on_hover_cursor(egui::CursorIcon::PointingHand);
     let sh = theme::anim_bool(&ctx, sresp.id.with("h"), sresp.hovered(), 0.15);
     ui.painter().circle_filled(spos, 16.0, theme::glass(0.1 * sh));
-    let scolor = if shuffled { theme::text() } else { theme::lerp_color(theme::text_dim(), theme::text(), sh) };
+    let scolor = if smart {
+        app.accent_color()
+    } else if shuffled {
+        theme::text()
+    } else {
+        theme::lerp_color(theme::text_dim(), theme::text(), sh)
+    };
     icon_at(ui, spos, icon::SHUFFLE, 16.0, scolor);
+    if smart {
+        icon_at(ui, spos + vec2(8.0, -7.0), icon::SPARKLES, 9.0, app.accent_color());
+    }
     if shuffled {
         ui.painter().circle_filled(spos + vec2(0.0, 14.0), 2.0, app.accent_color());
     }
     if sresp.clicked() {
-        app.toggle_shuffle();
+        app.cycle_shuffle();
     }
 
     // Volume: click to mute, scroll to change.
@@ -3676,6 +3705,31 @@ mod tests {
         assert_eq!(open(&mut mini, high, true), []);
         assert!(!mini.drawer_up);
         assert_eq!(open(&mut mini, Rect::from_min_size(high.min, grown.size()), false), []);
+    }
+
+    #[test]
+    fn leaving_mini_while_drawer_is_open_above_keeps_the_strips_bottom_place() {
+        let ctx = egui::Context::default();
+        let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0, 1040.0));
+        let corner = Rect::from_min_size(pos2(1504.0, 912.0), SIZE);
+        let opened_top = pos2(corner.min.x, corner.min.y - UP_NEXT_H);
+        let grown = Rect::from_min_size(opened_top, SIZE + vec2(0.0, UP_NEXT_H));
+        let mut mini = Mini::load(|_: &str| None);
+        mini.work_area = Some(area);
+        mini.on = true;
+        let mut out = ctx.run_ui(at(corner, corner.size()), |ui| mini.set_drawer(ui.ctx(), StripDrawer::Lyrics));
+        out.textures_delta.clear();
+        assert!(mini.drawer_up);
+        // Leave mini player (expand to full window) while the lyrics drawer is open above.
+        let mut out = ctx.run_ui(at(grown, grown.size()), |ui| mini.toggle(ui.ctx(), 0.0, false));
+        out.textures_delta.clear();
+        assert_eq!(mini.drawer, StripDrawer::None);
+        // On the next frame, `resize()` calls `unlifted()` before saving `self.place`.
+        let mut out = ctx.run_ui(at(grown, grown.size()), |ui| {
+            let p = Place { x: opened_top.x, y: opened_top.y, w: SIZE.x, h: SIZE.y, scale: 1.0, zoom: 1.0 };
+            assert_eq!(mini.unlifted(ui.ctx(), p).y, corner.min.y);
+        });
+        out.textures_delta.clear();
     }
 
     /// A zoom (or another monitor's scale) asks for the strip's size again: with the list
