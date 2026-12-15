@@ -1095,6 +1095,12 @@ pub struct App {
     proxy_url: String,
     proxy_error: Option<String>,
     proxy_test: Arc<std::sync::Mutex<ProxyTest>>,
+    /// Settings › Network › DNS: the saved DNS-over-HTTPS setting (`dns::active()` is this
+    /// run's), the mode picked on the page, the custom DoH URL being typed, and its error.
+    dns_saved: crate::dns::Setting,
+    dns_mode: crate::dns::Setting,
+    dns_url: String,
+    dns_error: Option<String>,
     /// Close and start again (the proxy changed).
     restart_app: bool,
     /// The media controls' cover as a local file (video id, `file://` path), fetched
@@ -1563,6 +1569,13 @@ impl App {
             },
             proxy_error: None,
             proxy_test: Default::default(),
+            dns_saved: crate::dns::active().clone(),
+            dns_mode: crate::dns::active().clone(),
+            dns_url: match crate::dns::active() {
+                crate::dns::Setting::Custom(u) => u.clone(),
+                _ => String::new(),
+            },
+            dns_error: None,
             restart_app: false,
             media_cover: Default::default(),
             radio_pending: None,

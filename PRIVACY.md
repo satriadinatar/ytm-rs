@@ -15,5 +15,6 @@ ytm-rs has no accounts of its own and collects nothing about you. It only talks 
 - **GitHub** (`github.com`, `api.github.com`) to check for and download app updates (you can turn this off in **Settings › About › Updates**), and to download `yt-dlp` when an age-restricted song is played on an account without Premium.
 - **Discord**, through the Discord app on your PC, when **Show what I'm playing on Discord** is on.
 - **AirPlay speakers on your local network**, only when **Settings › Playback › Find speakers on your network** is on: the app looks for them (mDNS), and the one you pick in Play on receives the music you play, the app's name and your PC's network address. Nothing leaves your local network.
+- **DNS over HTTPS** (`cloudflare-dns.com`, `dns.google`, `dns.quad9.net`, or the server you enter), only when you pick a provider in **Settings › Network › DNS over HTTPS** (and no proxy is active): receives the hostnames the app connects to in order to look up their IP addresses.
 
 The app itself sends no analytics, telemetry or crash reports.

@@ -159,9 +159,9 @@ pub fn redact(u: &url::Url) -> String {
     format!("{}://{user}{host}{port}", u.scheme())
 }
 
-/// Route a client through the active setting.
+/// Route a client through the active proxy and DNS settings.
 pub fn apply(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-    apply_with(b, active())
+    apply_with(b, active(), crate::dns::resolver())
 }
 
 /// Tor gives each SOCKS username a circuit of its own, so a new name is a new exit.
@@ -241,8 +241,8 @@ pub async fn new_circuit(available: impl AsyncFn(&reqwest::Client) -> bool) -> b
     false
 }
 
-fn apply_with(b: reqwest::ClientBuilder, s: &Setting) -> reqwest::ClientBuilder {
-    match (s, s.resolve()) {
+fn apply_with(b: reqwest::ClientBuilder, s: &Setting, dns: Option<crate::dns::Resolver>) -> reqwest::ClientBuilder {
+    let b = match (s, s.resolve()) {
         // Outside Windows that's the environment, which reqwest reads by itself (NO_PROXY too).
         (Setting::System, _) if cfg!(not(windows)) => b,
         (_, Some(p)) => match reqwest::Proxy::all(p.as_str()) {
@@ -255,15 +255,24 @@ fn apply_with(b: reqwest::ClientBuilder, s: &Setting) -> reqwest::ClientBuilder 
         (Setting::Off, None) => b.no_proxy(),
         // System with nothing set in Windows: reqwest still honours HTTPS_PROXY & co.
         _ => b,
+    };
+    // When an external proxy is active, the proxy resolves target hostnames itself;
+    // otherwise attach our custom DoH resolver if one is configured.
+    if s.resolve().is_none()
+        && let Some(r) = dns
+    {
+        b.dns_resolver(std::sync::Arc::new(r))
+    } else {
+        b
     }
 }
 
 /// Hand the active setting to a child process (the sign-in windows). A proxy the
-/// webview can't use itself goes through the local relay instead.
+/// webview can't use itself, or a custom DNS resolver, goes through the local relay instead.
 pub fn pass_to(cmd: &mut std::process::Command) {
     let v = match (active(), RELAY.get()) {
-        (Setting::Off, _) => "off".to_owned(),
         (_, Some(port)) if needs_relay() => format!("http://127.0.0.1:{port}"),
+        (Setting::Off, _) => "off".to_owned(),
         (Setting::Custom(u), _) => u.clone(),
         (Setting::System, _) => "system".to_owned(),
     };
@@ -272,16 +281,17 @@ pub fn pass_to(cmd: &mut std::process::Command) {
 
 static RELAY: OnceLock<u16> = OnceLock::new();
 
-/// Whether the sign-in windows need the relay: Chromium can't sign in to a SOCKS
-/// proxy at all, and for an HTTP one it would ask in a box of its own; WebKitGTK is
-/// only told a host and port. On Windows a system proxy is WebView2's own business.
+/// Whether the sign-in windows (or yt-dlp) need the local CONNECT relay: Chromium can't
+/// sign in to a SOCKS proxy at all, and for an HTTP one it would ask in a box of its own;
+/// WebKitGTK is only told a host and port. When custom DNS is active without an external
+/// proxy, the relay also lets the webview and yt-dlp resolve through it.
 pub fn needs_relay() -> bool {
     let p = match active() {
         Setting::Custom(_) => active().resolve(),
         _ if cfg!(target_os = "linux") => webkit_proxy(),
         _ => None,
     };
-    p.is_some_and(|p| !p.username().is_empty() || p.scheme().starts_with("socks") || p.scheme() == "https")
+    p.is_some_and(|p| !p.username().is_empty() || p.scheme().starts_with("socks") || p.scheme() == "https") || (!in_use() && crate::dns::in_use())
 }
 
 /// The proxy a WebKitGTK window is told. A system one that's `https://`, or that
@@ -334,6 +344,7 @@ async fn relay_one(client: &mut TcpStream) -> anyhow::Result<()> {
         anyhow::bail!("{method} isn't CONNECT");
     }
     let (host, port) = target.rsplit_once(':').ok_or_else(|| anyhow::anyhow!("bad target {target}"))?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
     let mut upstream = match connect(host, port.parse()?).await {
         Ok(s) => s,
         Err(e) => {
@@ -381,9 +392,15 @@ pub fn webview(b: wry::WebViewBuilder<'_>, unbound: bool) -> wry::WebViewBuilder
 
 /// For yt-dlp: `--proxy <url>`, or `--proxy ""` (direct) when the proxy is off. One with
 /// a password goes by `ytdlp_env` instead: other programs can read a command line.
+/// When custom DNS is active without an external proxy, route through the local relay.
 pub fn ytdlp_args() -> Vec<String> {
     match (active(), active().resolve()) {
         (_, Some(p)) if !has_login(&p) => vec!["--proxy".into(), p.to_string()],
+        (_, None) if crate::dns::in_use() => match RELAY.get() {
+            Some(port) => vec!["--proxy".into(), format!("http://127.0.0.1:{port}")],
+            None if matches!(active(), Setting::Off) => vec!["--proxy".into(), String::new()],
+            None => vec![],
+        },
         (Setting::Off, None) => vec!["--proxy".into(), String::new()],
         _ => vec![],
     }
@@ -405,10 +422,21 @@ fn has_login(p: &url::Url) -> bool {
     !p.username().is_empty() || p.password().is_some()
 }
 
-/// A TCP connection to `host:port`, through the active proxy when there is one.
-/// Used for Listen together's WebSocket, which reqwest doesn't carry.
+/// A TCP connection to `host:port`, through the active proxy (or custom DNS resolver)
+/// when one is set. Used for Listen together's WebSocket and the local CONNECT relay.
 pub async fn connect(host: &str, port: u16) -> anyhow::Result<TcpStream> {
     let Some(p) = active().resolve().or_else(env_proxy) else {
+        if let Some(r) = crate::dns::resolver() {
+            let ips = r.lookup(host).await?;
+            let mut last_err = None;
+            for ip in ips {
+                match TcpStream::connect(std::net::SocketAddr::new(ip, port)).await {
+                    Ok(s) => return Ok(s),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            return Err(last_err.map(anyhow::Error::from).unwrap_or_else(|| anyhow::anyhow!("no reachable address for {host}")));
+        }
         return Ok(TcpStream::connect((host, port)).await?);
     };
     let (ph, pp) = (p.host_str().unwrap_or_default().to_owned(), p.port_or_known_default().unwrap_or(8080));
@@ -561,13 +589,14 @@ fn windows_proxy() -> Option<(bool, String)> {
     }
 }
 
-/// Try a setting before saving it: one request through it to YouTube Music.
-pub async fn test(s: &Setting) -> anyhow::Result<Duration> {
+/// Try a proxy and DNS setting before saving: one request through them to YouTube Music.
+pub async fn test(s: &Setting, dns: &crate::dns::Setting) -> anyhow::Result<Duration> {
     if let Setting::Custom(u) = s {
         parse(u)?;
     }
+    let resolver = crate::dns::resolver_for(dns)?;
     // As long as the app itself would wait, so a slow line that works isn't failed here.
-    let http = apply_with(reqwest::Client::builder().connect_timeout(CONNECT).timeout(CONNECT + Duration::from_secs(5)), s).build()?;
+    let http = apply_with(reqwest::Client::builder().connect_timeout(CONNECT).timeout(CONNECT + Duration::from_secs(5)), s, resolver).build()?;
     let t0 = Instant::now();
     if let Err(e) = http.get("https://music.youtube.com/generate_204").send().await.and_then(|r| r.error_for_status()) {
         anyhow::bail!(plain(e.without_url(), s.resolve().as_ref()));
@@ -582,7 +611,7 @@ pub async fn test(s: &Setting) -> anyhow::Result<Duration> {
     Ok(took)
 }
 
-/// The usual ways a proxy fails, said plainly.
+/// The usual ways a connection test fails, said plainly.
 fn plain(e: reqwest::Error, proxy: Option<&url::Url>) -> String {
     let mut chain = e.to_string();
     let mut src = std::error::Error::source(&e);
@@ -590,8 +619,11 @@ fn plain(e: reqwest::Error, proxy: Option<&url::Url>) -> String {
         chain += &format!(": {s}");
         src = s.source();
     }
+    let Some(proxy) = proxy else {
+        return chain;
+    };
     let chain = chain.to_lowercase();
-    let at = proxy.map(|p| format!("{}:{}", p.host_str().unwrap_or_default(), p.port_or_known_default().unwrap_or(0))).unwrap_or_default();
+    let at = format!("{}:{}", proxy.host_str().unwrap_or_default(), proxy.port_or_known_default().unwrap_or(0));
     if chain.contains("10061") || chain.contains("refused") {
         crate::tr!("settings-proxy-not-answering", address = at)
     } else if e.is_timeout() || chain.contains("timed out") {

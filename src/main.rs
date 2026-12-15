@@ -23,6 +23,7 @@ mod canvas;
 mod deeplink;
 mod destination;
 mod discord;
+mod dns;
 #[cfg(target_os = "macos")]
 mod dock_icon;
 mod downloads;
@@ -143,6 +144,7 @@ fn main() -> eframe::Result {
     trim_heap_periodically();
     update::clean_portable();
     stream::init_dev_hooks();
+    dns::init(&data_dir());
     proxy::init(&data_dir());
     rtss::init(&data_dir());
 
