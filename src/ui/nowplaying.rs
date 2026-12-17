@@ -2085,13 +2085,15 @@ pub(super) fn set_video_quality(app: &mut App, height: u32) {
         return;
     }
     app.video_quality = height;
+    let (eff_h, allow_60fps) = app.effective_video_spec();
     if let Some((id, player)) = &mut app.video {
         let id = id.clone();
         *player = None;
+        app.video_spec = Some((id.clone(), eff_h, allow_60fps));
         if app.is_live_playing(&id) {
             app.play_current();
         } else {
-            app.backend.request(crate::backend::Req::VideoStream { video_id: id, max_height: height });
+            app.backend.request(crate::backend::Req::VideoStream { video_id: id, max_height: eff_h, allow_60fps });
         }
     }
 }
@@ -2103,17 +2105,28 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
     if app.window_hidden || (app.mini.busy() && !super::mini::video_active()) {
         return None;
     }
+    let (eff_h, allow_60fps) = app.effective_video_spec();
+    let want_spec = (track.id.clone(), eff_h, allow_60fps);
     if app.is_live_playing(&track.id) {
-        if app.video.as_ref().is_none_or(|(id, p)| *id != track.id || p.is_none()) {
+        if app.video_spec.as_ref() != Some(&want_spec) && app.video_spec.as_ref().is_some_and(|(id, _, _)| *id == track.id) {
+            // PiP <-> Full Window quality/fps transition on a live stream.
+            app.video_spec = Some(want_spec);
+            app.play_current();
+        } else if app.video.as_ref().is_none_or(|(id, p)| *id != track.id || p.is_none()) {
             let player = app.backend.attach_live(&track.id);
             app.video = Some((track.id.clone(), player));
+            app.video_spec = Some(want_spec);
         }
-    } else if app.video.as_ref().is_none_or(|(id, _)| *id != track.id) {
+    } else if app.video.as_ref().is_none_or(|(id, _)| *id != track.id) || app.video_spec.as_ref() != Some(&want_spec) {
+        let same_track = app.video.as_ref().is_some_and(|(id, _)| *id == track.id);
         app.video = Some((track.id.clone(), None));
-        app.video_frame = None;
-        app.video_content = None;
-        app.glow = None;
-        app.backend.request(crate::backend::Req::VideoStream { video_id: track.id.clone(), max_height: app.video_quality });
+        if !same_track {
+            app.video_frame = None;
+            app.video_content = None;
+            app.glow = None;
+        }
+        app.video_spec = Some(want_spec);
+        app.backend.request(crate::backend::Req::VideoStream { video_id: track.id.clone(), max_height: eff_h, allow_60fps });
     }
     // On its way at another quality: the last picture stays up meanwhile.
     let Some(player) = app.video.as_ref()?.1.as_ref() else { return app.video_frame.clone() };

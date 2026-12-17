@@ -99,9 +99,9 @@ impl rodio::Source for LiveAudioSource {
     }
 }
 
-/// Pick the best H.264+AAC variant from an HLS master playlist at or below `max_height`,
-/// preferring <= 30 fps so CPU H.264 decoding stays smooth in a mini player.
-pub fn pick_variant(master: &str, base: &reqwest::Url, max_height: u32) -> Option<LiveVariant> {
+/// Pick the best H.264+AAC variant from an HLS master playlist at or below `max_height`.
+/// Full window (`allow_60fps`) prefers 60 fps; Mini PiP prefers <= 30 fps for lighter CPU.
+pub fn pick_variant(master: &str, base: &reqwest::Url, max_height: u32, allow_60fps: bool) -> Option<LiveVariant> {
     let mut variants = Vec::new();
     let mut pending: Option<(u32, u32, u32, u64)> = None;
     for line in master.lines().map(str::trim) {
@@ -124,7 +124,13 @@ pub fn pick_variant(master: &str, base: &reqwest::Url, max_height: u32) -> Optio
     let under = variants
         .iter()
         .filter(|v| v.height <= max_height)
-        .max_by_key(|v| (v.height, v.fps <= 30, v.bandwidth))
+        .max_by_key(|v| {
+            if allow_60fps {
+                (v.height, v.fps as i32, v.bandwidth)
+            } else {
+                (v.height, if v.fps <= 30 { 1 } else { 0 }, v.bandwidth)
+            }
+        })
         .cloned();
     under.or_else(|| variants.into_iter().min_by_key(|v| (v.height, v.fps)))
 }
@@ -235,7 +241,7 @@ fn decode_h264_segment(dec: &mut H264Decoder, h264: &[u8]) -> Vec<egui::ColorIma
     frames
 }
 
-async fn resolve_variant(http: &reqwest::Client, video_id: &str, visitor_data: &str, max_height: u32) -> anyhow::Result<LiveVariant> {
+async fn resolve_variant(http: &reqwest::Client, video_id: &str, visitor_data: &str, max_height: u32, allow_60fps: bool) -> anyhow::Result<LiveVariant> {
     let resp = innertube::player(http, video_id, visitor_data).await?;
     let master_url = resp["streamingData"]["hlsManifestUrl"]
         .as_str()
@@ -249,7 +255,7 @@ async fn resolve_variant(http: &reqwest::Client, video_id: &str, visitor_data: &
         .error_for_status()?;
     let base = master_resp.url().clone();
     let master_text = master_resp.text().await?;
-    pick_variant(&master_text, &base, max_height)
+    pick_variant(&master_text, &base, max_height, allow_60fps)
         .ok_or_else(|| anyhow::anyhow!("no playable H.264 variant in live HLS manifest"))
 }
 
@@ -315,12 +321,13 @@ pub async fn start(
     video_id: String,
     visitor_data: String,
     max_height: u32,
+    allow_60fps: bool,
     status: Arc<AudioStatus>,
     generation: u64,
     hub: Arc<LiveHub>,
     shared: Arc<Shared>,
 ) -> anyhow::Result<(LiveAudioSource, u32)> {
-    let variant = resolve_variant(&http, &video_id, &visitor_data, max_height).await?;
+    let variant = resolve_variant(&http, &video_id, &visitor_data, max_height, allow_60fps).await?;
     let height = variant.height;
     log::info!("live {video_id}: {}x{}@{}fps", variant.width, height, variant.fps);
     let playlist = fetch_playlist(&http, &variant.url).await?;
@@ -358,6 +365,7 @@ pub async fn start(
                 video_id,
                 visitor_data,
                 max_height,
+                allow_60fps,
                 status,
                 generation,
                 hub,
@@ -385,6 +393,7 @@ struct Session {
     video_id: String,
     visitor_data: String,
     max_height: u32,
+    allow_60fps: bool,
     status: Arc<AudioStatus>,
     generation: u64,
     hub: Arc<LiveHub>,
@@ -440,7 +449,7 @@ impl Session {
                         log::warn!("live {}: playlist poll failed ({errors}): {e:#}", self.video_id);
                         // The playlist's address can expire: ask for a fresh one.
                         if errors >= 3
-                            && let Ok(v) = self.handle.block_on(resolve_variant(&self.http, &self.video_id, &self.visitor_data, self.max_height))
+                            && let Ok(v) = self.handle.block_on(resolve_variant(&self.http, &self.video_id, &self.visitor_data, self.max_height, self.allow_60fps))
                         {
                             self.media_url = v.url;
                             errors = 0;
@@ -561,12 +570,17 @@ v720_30.m3u8
 v1080.m3u8
 ";
         let base = reqwest::Url::parse("https://manifest.googlevideo.com/api/manifest/hls_variant/master.m3u8").unwrap();
-        let v720 = pick_variant(master, &base, 720).unwrap();
+        let v720 = pick_variant(master, &base, 720, false).unwrap();
         assert_eq!(v720.height, 720);
         assert_eq!(v720.fps, 30);
         assert!(v720.url.ends_with("/v720_30.m3u8"));
 
-        let v480 = pick_variant(master, &base, 480).unwrap();
+        let v720_60 = pick_variant(master, &base, 720, true).unwrap();
+        assert_eq!(v720_60.height, 720);
+        assert_eq!(v720_60.fps, 60);
+        assert!(v720_60.url.ends_with("/v720_60.m3u8"));
+
+        let v480 = pick_variant(master, &base, 480, false).unwrap();
         assert_eq!(v480.height, 360);
     }
 

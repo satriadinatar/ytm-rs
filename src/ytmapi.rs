@@ -528,6 +528,38 @@ impl Api {
         Ok(v)
     }
 
+    /// POST `body` to youtube.com's `/youtubei/v1/<endpoint>` signed in when `auth` and an
+    /// account is present, otherwise anonymously with the `WEB` client and consent cookie.
+    pub async fn call_youtube(&self, endpoint: &str, mut body: Value, auth: bool) -> anyhow::Result<Value> {
+        if auth && self.account().is_some() {
+            return self.call_youtube_signed_in(endpoint, body).await;
+        }
+        const YOUTUBE: &str = "https://www.youtube.com";
+        const VERSION: &str = "2.20261006.01.00";
+        anyhow::ensure!(!self.unavailable.load(Relaxed), Unavailable);
+        let locale = self.locale();
+        body["context"] = json!({ "client": { "clientName": "WEB", "clientVersion": VERSION, "hl": locale.hl, "gl": locale.gl } });
+        let resp = crate::proxy::http()
+            .post(format!("{YOUTUBE}/youtubei/v1/{endpoint}?prettyPrint=false"))
+            .header("User-Agent", webmusic::UA)
+            .header("Origin", YOUTUBE)
+            .header("Referer", format!("{YOUTUBE}/"))
+            .header("X-YouTube-Client-Name", "1")
+            .header("X-YouTube-Client-Version", VERSION)
+            .header("Cookie", CONSENT)
+            .timeout(Duration::from_secs(15))
+            .json(&body)
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            let msg = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"]["message"].as_str().map(str::to_owned));
+            anyhow::bail!(ApiError { status: status.as_u16(), msg: msg.unwrap_or_default() });
+        }
+        Ok(serde_json::from_str(&text)?)
+    }
+
     /// POST `body` to youtube.com's `/youtubei/v1/<endpoint>` as the signed-in account, the
     /// way its web client does: for what only youtube.com answers.
     pub async fn call_youtube_signed_in(&self, endpoint: &str, mut body: Value) -> anyhow::Result<Value> {

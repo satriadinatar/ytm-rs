@@ -984,8 +984,8 @@ impl App {
             self.toast = None;
             self.settle();
         }
-        // With a video on show, the mini player is that video (picture in picture).
-        let video = on && self.np_open && self.shown_video().is_some();
+        // With a video on show (Now playing or YouTube Watch page), the mini player is PiP.
+        let video = on && (self.np_open || self.youtube_watch_open()) && self.shown_video().is_some();
         self.mini.toggle(ctx, now, video);
     }
 

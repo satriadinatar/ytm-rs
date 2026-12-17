@@ -665,6 +665,9 @@ pub struct App {
     yt: youtube::State,
     /// Currently playing YouTube video ID when watching from the YouTube segment (`true` = live).
     yt_playing: Option<(String, bool)>,
+    /// Last `(video_id, max_height, allow_60fps)` requested for `self.video`, so entering or
+    /// leaving Mini PiP automatically switches between max 720p30 and Full Window (up to 1080p60).
+    video_spec: Option<(String, u32, bool)>,
     /// Albums and playlists opened lately, so going back to one shows it at once (and
     /// refreshes it quietly), and their loads under way.
     lists: Lists,
@@ -1662,6 +1665,7 @@ impl App {
             search_rect: None,
             yt: youtube::State::default(),
             yt_playing: None,
+            video_spec: None,
             search_focused: false,
             search_refocus: false,
             forget_held: false,
@@ -2102,6 +2106,24 @@ impl App {
 
     pub(super) fn is_youtube_playing(&self, id: &str) -> bool {
         self.yt_playing.as_ref().is_some_and(|(vid, _)| vid == id)
+    }
+
+    pub(super) fn youtube_watch_open(&self) -> bool {
+        !self.mini.busy()
+            && !self.settings_open
+            && self.page == Page::YouTube
+            && self.yt.watching.is_some()
+            && self.current_id().is_some_and(|id| self.yt.watching.as_deref() == Some(id))
+    }
+
+    /// Effective `(max_height, allow_60fps)` for video playback: Mini PiP is capped at
+    /// 720p30 to stay light in the corner, while Full Window allows up to 1080p60.
+    pub(super) fn effective_video_spec(&self) -> (u32, bool) {
+        if self.mini.active() && mini::video_active() {
+            (self.video_quality.min(720), false)
+        } else {
+            (self.video_quality, true)
+        }
     }
 
     /// The search tab shown for the search `q`: the one picked on it, while signed in.
@@ -3048,8 +3070,8 @@ impl eframe::App for App {
         if np > 0.001 {
             theme::set_mode(&ctx, false);
             nowplaying::overlay(self, &ctx, now);
-        } else if self.cover_clip.is_some() || self.video.is_some() {
-            // Now playing's closed, and its own cleanup only runs while it's drawn.
+        } else if !self.youtube_watch_open() && (self.cover_clip.is_some() || self.video.is_some()) {
+            // Neither Now playing nor the YouTube watch page is showing video.
             self.drop_cover_clip(now);
             self.video = None;
             self.video_frame = None;

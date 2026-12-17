@@ -282,11 +282,13 @@ impl App {
                 }
                 self.mood = Some(m);
             }
-            Resp::VideoStream { video_id, max_height, stream } => {
-                // Not one asked for before the quality changed.
+            Resp::VideoStream { video_id, max_height, allow_60fps, stream } => {
+                // Not one asked for before the quality or PiP/Full Window mode changed.
+                let (eff_h, eff_60) = self.effective_video_spec();
                 if let Some((id, player)) = &mut self.video
                     && *id == video_id
-                    && max_height == self.video_quality
+                    && max_height == eff_h
+                    && allow_60fps == eff_60
                 {
                     let none = stream.is_none();
                     *player = stream.map(|s| crate::video::Player::start(s, self.backend.http(), self.audio.status.clone()));
@@ -306,7 +308,13 @@ impl App {
                 }
             }
             Resp::YouTubeSearch { query, filter, results, failed } => {
-                self.yt.on_results(query, filter, results, failed);
+                self.yt.on_search(query, filter, results, failed);
+            }
+            Resp::YouTubeFeed { kind, continuation, append, feed, failed } => {
+                self.yt.on_feed(kind, continuation, append, feed, failed);
+            }
+            Resp::YouTubeWatch { video_id, watch } => {
+                self.yt.on_watch(video_id, watch);
             }
             Resp::YouTubeOpen { video, pip } => {
                 self.yt.opening = false;

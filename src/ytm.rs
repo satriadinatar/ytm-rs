@@ -1486,8 +1486,12 @@ pub async fn comments(api: &Api, video_id: &str, auth: bool) -> anyhow::Result<O
     // By its title in English; in another language by its content: Up next holds the
     // queue, Lyrics and Related are pages of their own, Comments a list loaded later.
     let tab = tabs.clone().find(|t| t["tabRenderer"]["title"] == "Comments").or_else(|| tabs.find(|t| !t["tabRenderer"]["content"]["sectionListRenderer"].is_null()));
-    let Some(token) = tab.and_then(|t| first_string(&t["tabRenderer"]["content"], "continuation")) else { return Ok(None) };
-    api.call("next", json!({ "continuation": token }), auth).await.map(Some)
+    if let Some(token) = tab.and_then(|t| first_string(&t["tabRenderer"]["content"], "continuation")) {
+        return api.call("next", json!({ "continuation": token }), auth).await.map(Some);
+    }
+    // Non-music YouTube videos often omit the Comments tab on music.youtube.com;
+    // fall back to www.youtube.com/next, whose comments format is identical.
+    crate::youtube::comments_first_page(api, video_id, auth).await
 }
 
 /// The lyrics YouTube Music shows on a song's Lyrics tab (licensed from Musixmatch or

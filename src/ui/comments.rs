@@ -646,6 +646,16 @@ enum Act {
 
 /// The panel: the count and Top / Newest, the comment box, then the comments.
 pub fn panel(app: &mut App, ui: &mut Ui) {
+    render(app, ui, true);
+}
+
+/// Same comments list rendered directly inline without its own `ScrollArea`, for embedding
+/// inside a full scrollable Watch page.
+pub fn inline(app: &mut App, ui: &mut Ui) {
+    render(app, ui, false);
+}
+
+fn render(app: &mut App, ui: &mut Ui, scroll: bool) {
     let Some(video) = app.playing_id().map(str::to_owned) else { return };
     let mut guard = STATE.lock().unwrap();
     let st = &mut *guard;
@@ -670,7 +680,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                 acts.push(Act::Retry);
             }
         }
-        Load::Ready => list(app, ui, st, &mut acts),
+        Load::Ready => list(app, ui, st, &mut acts, scroll),
     }
     for a in acts {
         match a {
@@ -743,7 +753,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
 }
 
 /// The loaded list: header, comment box, comments and their open replies.
-fn list(app: &App, ui: &mut Ui, st: &mut State, acts: &mut Vec<Act>) {
+fn list(app: &App, ui: &mut Ui, st: &mut State, acts: &mut Vec<Act>, scroll: bool) {
     let signed_in = app.logged_in;
     let look = app.look();
     let row = look.app.row_look.clone();
@@ -762,7 +772,8 @@ fn list(app: &App, ui: &mut Ui, st: &mut State, acts: &mut Vec<Act>) {
         }
     });
     ui.add_space(10.0);
-    egui::ScrollArea::vertical().id_salt(("np-comments", st.video.clone(), st.newest)).auto_shrink(false).show(ui, |ui| {
+    let scroll_salt = ("np-comments", st.video.clone(), st.newest);
+    let mut body = |ui: &mut Ui| {
         composer(ui, st, signed_in, app.account_avatar.as_deref(), &row, acts);
         if st.sorting.is_some() {
             text_at(ui, ui.cursor().min + vec2(row.pad.max(8.0), 4.0), crate::tr!("comment-loading"), theme::regular(13.0), theme::text_dim(), 240.0);
@@ -790,7 +801,12 @@ fn list(app: &App, ui: &mut Ui, st: &mut State, acts: &mut Vec<Act>) {
             }
         }
         ui.add_space(24.0);
-    });
+    };
+    if scroll {
+        egui::ScrollArea::vertical().id_salt(scroll_salt).auto_shrink(false).show(ui, body);
+    } else {
+        body(ui);
+    }
 }
 
 /// A rounded text field in `rect`.

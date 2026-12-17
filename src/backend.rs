@@ -138,13 +138,17 @@ pub enum Req {
     /// mid-song): played without a lookup, and the video if it won't.
     Play { video_id: String, generation: u64, at: std::time::Duration, report: bool, song_of: Option<Track>, song: Option<Box<Track>> },
     /// A video's stream, for showing it: the tallest at most `max_height`.
-    VideoStream { video_id: String, max_height: u32 },
+    VideoStream { video_id: String, max_height: u32, allow_60fps: bool },
     /// Full YouTube search (`www.youtube.com/youtubei/v1/search`), separate from Music.
     YouTubeSearch { query: String, filter: crate::youtube::Filter },
+    /// YouTube Home (`FEwhat_to_watch`), Subscriptions (`FEsubscriptions`), or History (`FEhistory`).
+    YouTubeFeed { kind: crate::youtube::FeedKind, continuation: Option<String>, append: bool },
+    /// Watch-page metadata (channel, description, subscribe state) and recommended videos.
+    YouTubeWatch { video_id: String },
     /// Resolve a pasted YouTube URL or video ID to play (and optionally pop straight into PiP).
     YouTubeOpen { video_id: String, pip: bool },
     /// Play a live YouTube HLS stream (muxed MPEG-TS audio + H.264 video).
-    PlayLive { video_id: String, generation: u64, max_height: u32 },
+    PlayLive { video_id: String, generation: u64, max_height: u32, allow_60fps: bool },
     /// A song's music video, for Now playing's Song/Video switch.
     MusicVideo(Track),
     /// The animated cover standing in for a song's cover, if it has one.
@@ -235,8 +239,8 @@ impl Req {
             Req::PlayCollection { .. } => crate::tr!("settings-playback"),
             Req::Play { .. } | Req::PlayLive { .. } => crate::tr!("settings-playback"),
             Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } => crate::tr!("settings-playback"),
-            Req::VideoStream { .. } | Req::MusicVideo(_) | Req::YouTubeOpen { .. } => crate::tr!("ui-video"),
-            Req::YouTubeSearch { .. } => crate::tr!("settings-search"),
+            Req::VideoStream { .. } | Req::MusicVideo(_) | Req::YouTubeOpen { .. } | Req::YouTubeWatch { .. } => crate::tr!("ui-video"),
+            Req::YouTubeSearch { .. } | Req::YouTubeFeed { .. } => crate::tr!("nav-youtube"),
             Req::Canvas(_) => crate::tr!("settings-animated-covers"),
             Req::Like { .. } | Req::LikeMany { .. } | Req::UnlikeBoth { .. } => crate::tr!("ui-like"),
             Req::Dislike { .. } => crate::tr!("ui-dislike-song"),
@@ -265,7 +269,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Suggestions { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::Lyrics { .. } | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::SongAlbum(_))
+        matches!(self, Req::Suggest { .. } | Req::Suggestions { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::Lyrics { .. } | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::SongAlbum(_) | Req::YouTubeWatch { .. })
     }
 }
 
@@ -611,8 +615,10 @@ pub enum Resp {
     /// The next page of a search's songs or videos; `token` is the page it was asked by.
     SearchMore { query: String, scope: ytm::Scope, section: SearchSection, token: String, tracks: Vec<Track>, continuation: Option<String> },
     /// `None`: this video can't be shown; the picture stays.
-    VideoStream { video_id: String, max_height: u32, stream: Option<innertube::VideoStream> },
+    VideoStream { video_id: String, max_height: u32, allow_60fps: bool, stream: Option<innertube::VideoStream> },
     YouTubeSearch { query: String, filter: crate::youtube::Filter, results: Vec<crate::youtube::YtVideo>, failed: bool },
+    YouTubeFeed { kind: crate::youtube::FeedKind, continuation: Option<String>, append: bool, feed: crate::youtube::YtFeed, failed: bool },
+    YouTubeWatch { video_id: String, watch: Option<crate::youtube::YtWatch> },
     YouTubeOpen { video: crate::youtube::YtVideo, pip: bool },
     /// A live stream's audio is running and its video hub is ready to attach a `video::Player`.
     LiveReady { video_id: String, generation: u64 },
@@ -1566,6 +1572,10 @@ impl Backend {
             Req::YouTubeSearch { query, filter } => Some((query.clone(), *filter)),
             _ => None,
         };
+        let yt_feed = match &req {
+            Req::YouTubeFeed { kind, continuation, append } => Some((*kind, continuation.clone(), *append)),
+            _ => None,
+        };
         let kept = match &req {
             Req::DownloadMany { kept, .. } => kept.clone(),
             _ => None,
@@ -1651,12 +1661,16 @@ impl Backend {
             }
             let radio_failed = radio_ask.filter(|_| !matches!(resp, Some(Resp::Radio { .. })));
             let yt_failed = yt_search.filter(|_| !matches!(resp, Some(Resp::YouTubeSearch { .. })));
-            if resp.is_some() || kept.is_some() || radio_failed.is_some() || yt_failed.is_some() {
+            let yt_feed_failed = yt_feed.filter(|_| !matches!(resp, Some(Resp::YouTubeFeed { .. })));
+            if resp.is_some() || kept.is_some() || radio_failed.is_some() || yt_failed.is_some() || yt_feed_failed.is_some() {
                 if let Some(resp) = resp {
                     let _ = this.tx.send(resp);
                 }
                 if let Some((query, filter)) = yt_failed {
                     let _ = this.tx.send(Resp::YouTubeSearch { query, filter, results: Vec::new(), failed: true });
+                }
+                if let Some((kind, continuation, append)) = yt_feed_failed {
+                    let _ = this.tx.send(Resp::YouTubeFeed { kind, continuation, append, feed: Default::default(), failed: true });
                 }
                 if let Some(ask) = radio_failed {
                     let _ = this.tx.send(Resp::RadioFailed { ask });
@@ -1936,7 +1950,13 @@ impl Backend {
                     Resp::CommentsPage { token: tag, page: page.ok() }
                 }
                 Req::CommentsPage { token } => {
-                    let page = api.call("next", serde_json::json!({ "continuation": token }), me).await;
+                    let mut page = api.call("next", serde_json::json!({ "continuation": token }), me).await;
+                    let empty = page.as_ref().is_ok_and(|v| v.get("frameworkUpdates").is_none() && v.get("onResponseReceivedEndpoints").is_none());
+                    if (page.is_err() || empty)
+                        && let Ok(yt) = api.call_youtube("next", serde_json::json!({ "continuation": token }), me).await
+                    {
+                        page = Ok(yt);
+                    }
                     if let Err(e) = &page {
                         log::warn!("comments page: {e:#}");
                     }
@@ -2099,8 +2119,8 @@ impl Backend {
                         Resp::PlayError { generation, msg, offer_backup_at: None }
                     }
                 },
-                Req::PlayLive { video_id, generation, max_height } => {
-                    match self.start_live(&video_id, generation, max_height).await {
+                Req::PlayLive { video_id, generation, max_height, allow_60fps } => {
+                    match self.start_live(&video_id, generation, max_height, allow_60fps).await {
                         Ok(()) => Resp::LiveReady { video_id, generation },
                         Err(e) => {
                             log::warn!("live {video_id}: {e:#}");
@@ -2113,17 +2133,28 @@ impl Backend {
                     let results = crate::youtube::search(&self.http(), &query, filter, api.locale()).await?;
                     Resp::YouTubeSearch { query, filter, results, failed: false }
                 }
+                Req::YouTubeFeed { kind, continuation, append } => {
+                    let feed = crate::youtube::feed(api, kind, continuation.as_deref(), me).await?;
+                    Resp::YouTubeFeed { kind, continuation, append, feed, failed: false }
+                }
+                Req::YouTubeWatch { video_id } => {
+                    let watch = crate::youtube::watch(api, &video_id, me).await;
+                    if let Err(e) = &watch {
+                        log::warn!("youtube watch {video_id}: {e:#}");
+                    }
+                    Resp::YouTubeWatch { video_id, watch: watch.ok() }
+                }
                 Req::YouTubeOpen { video_id, pip } => {
                     let visitor = api.visitor_data(false).await.unwrap_or_default();
                     let video = crate::youtube::lookup_video(&self.http(), &video_id, &visitor).await?;
                     Resp::YouTubeOpen { video, pip }
                 }
-                Req::VideoStream { video_id, max_height } => {
-                    let found = async { innertube::video_stream(&self.http(), &video_id, &api.visitor_data(false).await?, max_height.into()).await }.await;
+                Req::VideoStream { video_id, max_height, allow_60fps } => {
+                    let found = async { innertube::video_stream(&self.http(), &video_id, &api.visitor_data(false).await?, max_height.into(), allow_60fps).await }.await;
                     if let Err(e) = &found {
                         log::warn!("video of {video_id}: {e:#}");
                     }
-                    Resp::VideoStream { video_id, max_height, stream: found.ok() }
+                    Resp::VideoStream { video_id, max_height, allow_60fps, stream: found.ok() }
                 }
                 Req::MusicVideo(song) => Resp::MusicVideo { video: self.music_video(&song).await?, song: song.id },
                 Req::Canvas(track) => Resp::Canvas { clip: crate::canvas::find(&self.http(), &self.data_dir, &track).await, video_id: track.id },
@@ -2755,7 +2786,7 @@ impl Backend {
         Ok(())
     }
 
-    async fn start_live(&self, video_id: &str, generation: u64, max_height: u32) -> anyhow::Result<()> {
+    async fn start_live(&self, video_id: &str, generation: u64, max_height: u32, allow_60fps: bool) -> anyhow::Result<()> {
         if let Some((_, prev)) = self.current.lock().unwrap().take() {
             prev.cancel();
         }
@@ -2771,6 +2802,7 @@ impl Backend {
             video_id.to_owned(),
             visitor,
             max_height,
+            allow_60fps,
             self.audio.status.clone(),
             generation,
             hub.clone(),

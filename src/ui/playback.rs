@@ -772,14 +772,17 @@ impl App {
         self.playing_as = carried.clone().map(|song| PlayingAs { generation: self.generation, listed: track.id.clone(), song });
         self.song_lookup = song_of.is_some().then_some(self.generation);
         if self.is_live_playing(&track.id) {
+            let (eff_h, allow_60fps) = self.effective_video_spec();
             self.video = Some((track.id.clone(), None));
+            self.video_spec = Some((track.id.clone(), eff_h, allow_60fps));
             self.video_frame = None;
             self.video_content = None;
             self.glow = None;
             self.backend.request(Req::PlayLive {
                 video_id: track.id.clone(),
                 generation: self.generation,
-                max_height: self.video_quality,
+                max_height: eff_h,
+                allow_60fps,
             });
         } else {
             self.backend.request(Req::Play { video_id: track.id.clone(), generation: self.generation, at: from, report, song_of, song: carried.map(Box::new) });
@@ -905,6 +908,8 @@ impl App {
     /// Keep the queue topped up so autoplay never stalls at the end; a playlist still
     /// coming in goes first.
     /// Play a standalone YouTube video or live stream without mixing it into music radio.
+    /// Opens the dedicated YouTube Watch page (with description, comments, and recommended
+    /// videos), or pops directly into Mini PiP (capped at 720p30) when `pip` is true.
     pub(super) fn play_youtube(&mut self, video: crate::youtube::YtVideo, pip: bool) {
         self.drop_pending_play();
         self.queue_source = None;
@@ -914,8 +919,14 @@ impl App {
         let track = video.to_track();
         self.queue.replace(vec![track], 0, None);
         self.choose_video(true);
-        self.np_open = true;
-        self.np_tab = super::NpTab::Art;
+        self.np_open = false;
+        self.settings_open = false;
+        if self.page != super::Page::YouTube {
+            let prev = std::mem::replace(&mut self.page, super::Page::YouTube);
+            self.back.push(prev);
+            self.forward.clear();
+        }
+        self.yt.open_watch(&video.id, &self.backend);
         self.play_current();
         if pip {
             self.actions.push(super::Action::Mini(true));
