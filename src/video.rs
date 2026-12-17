@@ -518,6 +518,36 @@ impl Shared {
     }
 }
 
+/// Producer handle for pushing decoded live-stream frames into a [`Player`].
+#[derive(Clone)]
+pub struct LiveSink {
+    shared: Arc<Shared>,
+}
+
+impl LiveSink {
+    pub fn push(&self, pts: f64, image: egui::ColorImage) {
+        let mut frames = self.shared.frames.lock().unwrap();
+        // Bound memory if playback pauses or lags behind live segments.
+        while frames.len() >= READY * 2 {
+            frames.pop_front();
+        }
+        frames.push_back(Frame { pts, image });
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.shared.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn set_failed(&self) {
+        self.shared.failed.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Convert a decoded H.264 frame to RGBA using standard BT.709 video colors.
+pub(crate) fn yuv_to_image(yuv: &openh264::decoder::DecodedYUV) -> egui::ColorImage {
+    to_image(yuv, Colors::default())
+}
+
 /// A video being decoded along with the audio. Stops when dropped.
 pub struct Player {
     shared: Arc<Shared>,
@@ -526,6 +556,11 @@ pub struct Player {
 }
 
 impl Player {
+    pub fn from_live(status: Arc<AudioStatus>, height: u32) -> (Self, LiveSink) {
+        let shared = Arc::new(Shared::default());
+        let sink = LiveSink { shared: shared.clone() };
+        (Self { shared, status, height }, sink)
+    }
     pub fn start(stream: VideoStream, http: reqwest::Client, status: Arc<AudioStatus>) -> Self {
         let height = stream.height;
         let shared = Arc::new(Shared::default());

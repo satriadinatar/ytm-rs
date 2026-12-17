@@ -178,6 +178,9 @@ impl App {
             Action::Open(Target::Playlist(id)) => self.go(Page::Playlist(id)),
             Action::Open(Target::Artist(id)) => self.go(Page::Artist(id)),
             Action::OpenLink(link, queue) => self.open_link(link, queue),
+            Action::PlayYouTube { video, pip } => {
+                self.play_youtube(video, pip);
+            }
             Action::PlayNext(t) | Action::Enqueue(t) | Action::QueueInsert { track: t, .. } if self.explicit_hidden(&t) => {}
             Action::PlayNext(t) => {
                 let entry = super::jam::host_entry(self, t, true);
@@ -820,16 +823,16 @@ impl App {
             if mini_shuffle {
                 self.cycle_shuffle();
             }
-            #[cfg(windows)]
-            if mini_transparent {
-                self.mini.toggle_strip_transparent();
-            }
-            #[cfg(not(windows))]
-            let _ = mini_transparent;
             if esc && !egui::Popup::is_any_open(ctx) && ctx.memory(|m| m.top_modal_layer()).is_none() {
                 self.mini.close_strip_drawer(ctx);
             }
         }
+        #[cfg(windows)]
+        if mini_transparent && (self.mini.strip_showing() || (self.mini.showing() && super::mini::video_active())) {
+            self.mini.toggle_strip_transparent();
+        }
+        #[cfg(not(windows))]
+        let _ = mini_transparent;
         // The mini player has no pages or now playing to go to, nor does a window on
         // its way back until it's there.
         let (back, fwd, lyr, queue, full, esc, refresh) =

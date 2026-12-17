@@ -8,7 +8,7 @@
 
 mod transport;
 
-pub(crate) use transport::unpack_audio;
+pub(crate) use transport::{unpack_audio, unpack_av};
 
 use std::num::NonZero;
 use std::ops::Range;
@@ -69,22 +69,22 @@ pub(crate) async fn safari_playlist(http: &reqwest::Client, url: &str, ua: &str)
 /// AAC's sample rates, by ADTS index.
 const RATES: [u32; 13] = [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350];
 /// Samples per AAC frame, per channel.
-const FRAME: u64 = 1024;
+pub(crate) const FRAME: u64 = 1024;
 /// The ID3 frame owner that carries a segment's start (a 33-bit, 90 kHz MPEG timestamp).
 const TIMESTAMP_OWNER: &[u8] = b"com.apple.streaming.transportStreamTimestamp\0";
 
 /// One ADTS frame in a segment.
 #[derive(Debug, PartialEq)]
-struct Adts {
-    payload: Range<usize>,
-    rate: u32,
-    channels: u16,
+pub(crate) struct Adts {
+    pub(crate) payload: Range<usize>,
+    pub(crate) rate: u32,
+    pub(crate) channels: u16,
     /// Where the next frame starts.
-    next: usize,
+    pub(crate) next: usize,
 }
 
 /// The ADTS frame at `off` in `data`, if one starts there and fits.
-fn adts_at(data: &[u8], off: usize) -> Option<Adts> {
+pub(crate) fn adts_at(data: &[u8], off: usize) -> Option<Adts> {
     let h = data.get(off..off + 7)?;
     // Sync word, then layer 0.
     if h[0] != 0xFF || h[1] & 0xF6 != 0xF0 {
@@ -119,7 +119,7 @@ fn id3(data: &[u8]) -> (usize, Option<f64>) {
     (end, ts)
 }
 
-fn channel_mask(n: u16) -> Channels {
+pub(crate) fn channel_mask(n: u16) -> Channels {
     match n {
         1 => Channels::FRONT_LEFT,
         _ => Channels::FRONT_LEFT | Channels::FRONT_RIGHT,

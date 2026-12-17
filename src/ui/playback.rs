@@ -724,6 +724,9 @@ impl App {
         // Noted again once it's playing: one that fails to start has got nowhere.
         self.left_from = None;
         let Some(track) = self.current().cloned() else { return };
+        if self.yt_playing.as_ref().is_some_and(|(vid, _)| vid != &track.id) {
+            self.yt_playing = None;
+        }
         self.note_list_place(&track.id);
         // A link's time goes before where it was left (#597).
         let linked = if at.is_zero() && !swap && !kept { self.link_start(&track.id, track.duration) } else { None };
@@ -768,7 +771,19 @@ impl App {
         let song_of = if carried.is_none() && (at.is_zero() || swap || kept) { self.song_of_current(&track) } else { None };
         self.playing_as = carried.clone().map(|song| PlayingAs { generation: self.generation, listed: track.id.clone(), song });
         self.song_lookup = song_of.is_some().then_some(self.generation);
-        self.backend.request(Req::Play { video_id: track.id.clone(), generation: self.generation, at: from, report, song_of, song: carried.map(Box::new) });
+        if self.is_live_playing(&track.id) {
+            self.video = Some((track.id.clone(), None));
+            self.video_frame = None;
+            self.video_content = None;
+            self.glow = None;
+            self.backend.request(Req::PlayLive {
+                video_id: track.id.clone(),
+                generation: self.generation,
+                max_height: self.video_quality,
+            });
+        } else {
+            self.backend.request(Req::Play { video_id: track.id.clone(), generation: self.generation, at: from, report, song_of, song: carried.map(Box::new) });
+        }
         self.show_in_media(&shown);
         if let Some(m) = &mut self.media {
             m.start(from);
@@ -889,7 +904,28 @@ impl App {
 
     /// Keep the queue topped up so autoplay never stalls at the end; a playlist still
     /// coming in goes first.
+    /// Play a standalone YouTube video or live stream without mixing it into music radio.
+    pub(super) fn play_youtube(&mut self, video: crate::youtube::YtVideo, pip: bool) {
+        self.drop_pending_play();
+        self.queue_source = None;
+        self.queue_list = None;
+        self.radio_pending = None;
+        self.yt_playing = Some((video.id.clone(), video.is_live));
+        let track = video.to_track();
+        self.queue.replace(vec![track], 0, None);
+        self.choose_video(true);
+        self.np_open = true;
+        self.np_tab = super::NpTab::Art;
+        self.play_current();
+        if pip {
+            self.actions.push(super::Action::Mini(true));
+        }
+    }
+
     pub(super) fn top_up(&mut self) {
+        if self.current_id().is_some_and(|id| self.is_youtube_playing(id)) {
+            return;
+        }
         if self.autoplay && self.radio_pending.is_none() && !self.jam.guest() && self.queue.fill.is_none() && self.queue.at_end() && self.queue.repeat != Repeat::All
             && let Some(t) = self.current().cloned()
         {

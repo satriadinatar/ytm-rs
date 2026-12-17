@@ -968,7 +968,7 @@ fn wants_bigger(px: u32, t: &Thumb, wide: bool) -> bool {
 }
 
 /// Paint a 16:9 widescreen thumbnail into `rect` (cropping 4:3 letterboxing or square images).
-fn paint_cover_wide(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32) {
+pub fn paint_cover_wide(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32) {
     let px = (rect.width().max(rect.height()) * ui.ctx().pixels_per_point()) as u32;
     cover_px_shown(ui, rect, thumbs, radius, zoom, px, true);
 }

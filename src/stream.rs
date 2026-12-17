@@ -174,6 +174,16 @@ impl Shared {
         Self::build(starts.len(), 0, windowed, duration_ms, loudness_db, false, false, Some(starts.into()), head_only)
     }
 
+    /// A lightweight handle for a live stream, used so cancellation stops the live fetcher
+    /// whenever the user switches tracks or stops playback.
+    pub fn live() -> Arc<Self> {
+        Self::build(0, 0, false, 0, None, false, false, None, false)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.lock().unwrap().cancelled
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build(n: usize, total: u64, windowed: bool, duration_ms: u64, loudness_db: Option<f32>, opus: bool, feed: bool, segments: Option<Arc<[f64]>>, head_only: bool) -> Arc<Self> {
         let limit = if head_only { HEAD_BLOCKS.min(n) } else { n };
@@ -1059,6 +1069,8 @@ pub enum TrackDecoder {
     Opus(Box<crate::opus::OpusSource>),
     /// AAC from HLS segments.
     Hls(Box<crate::hls::HlsSource>),
+    /// Live HLS stream (MPEG-TS AAC audio fed continuously by the live poller).
+    Live(Box<crate::live::LiveAudioSource>),
 }
 
 impl Iterator for TrackDecoder {
@@ -1069,6 +1081,7 @@ impl Iterator for TrackDecoder {
             Self::Aac(d) => d.next(),
             Self::Opus(d) => d.next(),
             Self::Hls(d) => d.next(),
+            Self::Live(d) => d.next(),
         }
     }
 }
@@ -1079,6 +1092,7 @@ impl rodio::Source for TrackDecoder {
             Self::Aac(d) => d.current_span_len(),
             Self::Opus(d) => d.current_span_len(),
             Self::Hls(d) => d.current_span_len(),
+            Self::Live(d) => d.current_span_len(),
         }
     }
     fn channels(&self) -> rodio::ChannelCount {
@@ -1086,6 +1100,7 @@ impl rodio::Source for TrackDecoder {
             Self::Aac(d) => d.channels(),
             Self::Opus(d) => d.channels(),
             Self::Hls(d) => d.channels(),
+            Self::Live(d) => d.channels(),
         }
     }
     fn sample_rate(&self) -> rodio::SampleRate {
@@ -1093,6 +1108,7 @@ impl rodio::Source for TrackDecoder {
             Self::Aac(d) => d.sample_rate(),
             Self::Opus(d) => d.sample_rate(),
             Self::Hls(d) => d.sample_rate(),
+            Self::Live(d) => d.sample_rate(),
         }
     }
     fn total_duration(&self) -> Option<Duration> {
@@ -1100,6 +1116,7 @@ impl rodio::Source for TrackDecoder {
             Self::Aac(d) => d.total_duration(),
             Self::Opus(d) => d.total_duration(),
             Self::Hls(d) => d.total_duration(),
+            Self::Live(d) => d.total_duration(),
         }
     }
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
@@ -1107,6 +1124,7 @@ impl rodio::Source for TrackDecoder {
             Self::Aac(d) => d.try_seek(pos),
             Self::Opus(d) => d.try_seek(pos),
             Self::Hls(d) => d.try_seek(pos),
+            Self::Live(d) => d.try_seek(pos),
         }
     }
 }

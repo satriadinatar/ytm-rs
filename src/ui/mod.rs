@@ -55,6 +55,7 @@ mod undo;
 mod vector;
 mod wheel;
 mod widgets;
+mod youtube;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -99,6 +100,8 @@ pub enum Page {
     Transfer,
     /// Listen together.
     Jam,
+    /// Dedicated YouTube video & live stream browser, kept separate from Music.
+    YouTube,
 }
 
 #[derive(Clone, Copy, PartialEq, Hash, Debug)]
@@ -263,6 +266,8 @@ pub enum Action {
     Open(Target),
     /// A pasted link: a song plays (with true, it goes to the queue's end), the rest opens.
     OpenLink(Link, bool),
+    /// Play a video or live stream from the YouTube segment (and optionally open Picture in Picture).
+    PlayYouTube { video: crate::youtube::YtVideo, pip: bool },
     PlayNext(Track),
     Enqueue(Track),
     Radio(Track),
@@ -656,6 +661,10 @@ pub struct App {
     /// A search's Show all, and the search it was opened on: its full song or video list,
     /// loading more as it's scrolled. Back closes it; another search starts without it.
     search_all: Option<(String, Scope, crate::backend::SearchSection)>,
+    /// Dedicated YouTube browser state, isolated from YouTube Music's search and library.
+    yt: youtube::State,
+    /// Currently playing YouTube video ID when watching from the YouTube segment (`true` = live).
+    yt_playing: Option<(String, bool)>,
     /// Albums and playlists opened lately, so going back to one shows it at once (and
     /// refreshes it quietly), and their loads under way.
     lists: Lists,
@@ -1651,6 +1660,8 @@ impl App {
             layer_time: 0.0,
             last_frame: 0.0,
             search_rect: None,
+            yt: youtube::State::default(),
+            yt_playing: None,
             search_focused: false,
             search_refocus: false,
             forget_held: false,
@@ -2083,6 +2094,14 @@ impl App {
     /// The request for a search of everything: the Spotify import's own query goes signed out.
     pub(super) fn search_req(&self, q: &str) -> Req {
         if self.xfer.signed_out_query.as_deref() == Some(q) { Req::SearchSignedOut(q.to_owned()) } else { Req::Search(q.to_owned()) }
+    }
+
+    pub(super) fn is_live_playing(&self, id: &str) -> bool {
+        self.yt_playing.as_ref().is_some_and(|(vid, live)| *live && vid == id)
+    }
+
+    pub(super) fn is_youtube_playing(&self, id: &str) -> bool {
+        self.yt_playing.as_ref().is_some_and(|(vid, _)| vid == id)
     }
 
     /// The search tab shown for the search `q`: the one picked on it, while signed in.

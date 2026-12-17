@@ -297,6 +297,21 @@ impl App {
                     }
                 }
             }
+            Resp::LiveReady { video_id, generation } => {
+                if generation == self.generation
+                    && self.current_id() == Some(video_id.as_str())
+                    && let Some(player) = self.backend.attach_live(&video_id)
+                {
+                    self.video = Some((video_id, Some(player)));
+                }
+            }
+            Resp::YouTubeSearch { query, filter, results, failed } => {
+                self.yt.on_results(query, filter, results, failed);
+            }
+            Resp::YouTubeOpen { video, pip } => {
+                self.yt.opening = false;
+                self.play_youtube(video, pip);
+            }
             Resp::Canvas { video_id, clip } => {
                 if let Some(c) = self.cover_clip.as_mut().filter(|c| c.id == video_id) {
                     c.player = clip.clone().map(|url| crate::video::Loop::start(url, self.backend.http(), c.px));

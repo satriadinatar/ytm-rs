@@ -1393,7 +1393,7 @@ impl Mini {
         let Ok(handle) = frame.window_handle() else { return };
         let RawWindowHandle::Win32(win32) = handle.as_raw() else { return };
         let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
-        let active = self.strip_showing() && self.strip_transparent && self.strip_opacity < 99.5;
+        let active = (self.strip_showing() || (self.showing() && video_active())) && self.strip_transparent && self.strip_opacity < 99.5;
 
         if !active {
             if self.applied_alpha.take().is_some() {
@@ -3833,6 +3833,7 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
     }
     ui.painter().rect_filled(r, 0.0, Color32::BLACK);
     let track = app.current().cloned();
+    let is_live = track.as_ref().is_some_and(|t| app.is_live_playing(&t.id));
     let video = app.shown_video().cloned();
     let frame = video.as_ref().and_then(|t| super::nowplaying::video_frame(app, &ctx, t));
     // The window takes its shape (see `keep_shape`); a song without a video leaves it be.
@@ -3851,8 +3852,24 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
         (None, None, None) => icon_at(ui, r.center(), icon::MUSIC, 32.0, theme::text_faint()),
     }
 
+    if is_live {
+        super::youtube::live_pill(ui.painter(), pos2(r.left() + 10.0, r.top() + 20.0));
+    }
+
+    let pip_opacity_center = cfg!(windows).then(|| {
+        let slots = if own_close_button() { 3.0 } else { 2.0 };
+        pos2(r.right() - 22.0 - 36.0 * slots, r.top() + 22.0)
+    });
+    let over_pip_opacity = pip_opacity_center.is_some_and(|c| {
+        let hit = Rect::from_center_size(c, Vec2::splat(32.0));
+        ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| hit.contains(p))
+    });
+    if !over_pip_opacity && !egui::Popup::is_any_open(&ctx) {
+        app.volume_wheel.cover(ui, r, false);
+    }
+
     // The controls, while pointed at (or one has the keyboard).
-    let keys = ["prev", "play", "next", "pin", "full", "close"];
+    let keys = ["prev", "play", "next", "pin", "full", "close", "opacity"];
     let btn_id = |key: &str| egui::Id::unique(("pip-btn", key));
     let focused = ctx.memory(|m| m.focused()).is_some_and(|f| keys.iter().any(|k| btn_id(k) == f));
     let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
@@ -3916,10 +3933,38 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
     if corner(ui, if pinned { icon::PIN } else { icon::PIN_OFF }, "pin", if pinned { crate::tr!("ui-unpin-window") } else { crate::tr!("settings-keep-on-top") }) {
         app.mini.set_pinned(&ctx, !pinned);
     }
+    #[cfg(windows)]
+    {
+        let on = app.mini.strip_transparent;
+        let pct = app.mini.strip_opacity.round() as u32;
+        let tip = if on {
+            format!("{} ({pct}%, T)", crate::tr!("settings-mini-strip-transparent"))
+        } else {
+            crate::tr!("player-with-shortcut", action = crate::tr!("settings-mini-strip-transparent"), key = "T")
+        };
+        let c = pos2(x, r.top() + 22.0);
+        let resp = btn(ui, c, 32.0, "opacity", &tip);
+        let col = if on { app.accent_color().gamma_multiply(reveal) } else { white };
+        paint_opacity_icon(ui.painter(), c, 6.5, col, on);
+        if resp.hovered() && reveal > 0.5 {
+            let scroll = super::autoscroll::wheel_y(ui);
+            if scroll != 0.0 {
+                app.mini.adjust_strip_opacity(if scroll > 0.0 { 5.0 } else { -5.0 }, now);
+            }
+        }
+        if live(&resp) {
+            app.mini.toggle_strip_transparent();
+        }
+    }
 
-    let mut faded = ui.new_child(egui::UiBuilder::new().max_rect(r));
-    faded.multiply_opacity(reveal);
-    seek_line(app, &mut faded, r, track.as_ref());
+    if is_live {
+        let bar = Rect::from_min_max(pos2(r.left(), r.bottom() - 3.0), r.max);
+        ui.painter().rect_filled(bar, 0.0, Color32::from_rgb(0xE0, 0x24, 0x24).gamma_multiply(reveal));
+    } else {
+        let mut faded = ui.new_child(egui::UiBuilder::new().max_rect(r));
+        faded.multiply_opacity(reveal);
+        seek_line(app, &mut faded, r, track.as_ref());
+    }
 }
 
 fn own_close_button() -> bool {

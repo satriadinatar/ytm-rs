@@ -84,6 +84,96 @@ pub(crate) fn unpack_audio(segment: &[u8]) -> anyhow::Result<Bytes> {
     Ok(ctx.audio.into())
 }
 
+mpeg2ts_reader::packet_filter_switch! {
+    AvFilter<AvContext> {
+        Pat: PatPacketFilter<AvContext>,
+        Pmt: PmtPacketFilter<AvContext>,
+        Audio: PesPacketFilter<AvContext, AvAudioConsumer>,
+        Video: PesPacketFilter<AvContext, AvVideoConsumer>,
+        Ignore: NullPacketFilter<AvContext>,
+    }
+}
+
+#[derive(Default)]
+pub struct AvContext {
+    changes: FilterChangeset<AvFilter>,
+    audio_pid: Option<Pid>,
+    video_pid: Option<Pid>,
+    audio: Vec<u8>,
+    video: Vec<u8>,
+}
+
+impl demultiplex::DemuxContext for AvContext {
+    type F = AvFilter;
+
+    fn filter_changeset(&mut self) -> &mut FilterChangeset<AvFilter> {
+        &mut self.changes
+    }
+
+    fn construct(&mut self, request: FilterRequest<'_, '_>) -> AvFilter {
+        match request {
+            FilterRequest::ByPid(Pid::PAT) => AvFilter::Pat(PatPacketFilter::default()),
+            FilterRequest::Pmt { pid, program_number } => AvFilter::Pmt(PmtPacketFilter::new(pid, program_number)),
+            FilterRequest::ByStream { stream_type: StreamType::ADTS, stream_info, .. }
+                if *self.audio_pid.get_or_insert(stream_info.elementary_pid()) == stream_info.elementary_pid() =>
+            {
+                AvFilter::Audio(PesPacketFilter::new(AvAudioConsumer))
+            }
+            FilterRequest::ByStream { stream_type: StreamType::H264, stream_info, .. }
+                if *self.video_pid.get_or_insert(stream_info.elementary_pid()) == stream_info.elementary_pid() =>
+            {
+                AvFilter::Video(PesPacketFilter::new(AvVideoConsumer))
+            }
+            _ => AvFilter::Ignore(NullPacketFilter::default()),
+        }
+    }
+}
+
+pub struct AvAudioConsumer;
+
+impl ElementaryStreamConsumer<AvContext> for AvAudioConsumer {
+    fn start_stream(&mut self, _: &mut AvContext) {}
+    fn begin_packet(&mut self, ctx: &mut AvContext, header: PesHeader<'_>) {
+        if let PesContents::Parsed(Some(packet)) = header.contents() {
+            ctx.audio.extend_from_slice(packet.payload());
+        }
+    }
+    fn continue_packet(&mut self, ctx: &mut AvContext, data: &[u8]) {
+        ctx.audio.extend_from_slice(data);
+    }
+    fn end_packet(&mut self, _: &mut AvContext) {}
+    fn continuity_error(&mut self, _: &mut AvContext) {}
+}
+
+pub struct AvVideoConsumer;
+
+impl ElementaryStreamConsumer<AvContext> for AvVideoConsumer {
+    fn start_stream(&mut self, _: &mut AvContext) {}
+    fn begin_packet(&mut self, ctx: &mut AvContext, header: PesHeader<'_>) {
+        if let PesContents::Parsed(Some(packet)) = header.contents() {
+            ctx.video.extend_from_slice(packet.payload());
+        }
+    }
+    fn continue_packet(&mut self, ctx: &mut AvContext, data: &[u8]) {
+        ctx.video.extend_from_slice(data);
+    }
+    fn end_packet(&mut self, _: &mut AvContext) {}
+    fn continuity_error(&mut self, _: &mut AvContext) {}
+}
+
+/// Extract both ADTS AAC audio and Annex-B H.264 video payloads from a muxed MPEG-TS
+/// live HLS segment.
+pub(crate) fn unpack_av(segment: &[u8]) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+    let (packets, remainder) = segment.as_chunks::<{ Packet::SIZE }>();
+    anyhow::ensure!(
+        !packets.is_empty() && remainder.is_empty() && packets.iter().all(|packet| packet[0] == 0x47),
+        "invalid MPEG-TS segment"
+    );
+    let mut ctx = AvContext::default();
+    Demultiplex::new(&mut ctx).push(&mut ctx, segment);
+    Ok((ctx.audio, ctx.video))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

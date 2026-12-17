@@ -244,7 +244,7 @@ const VISIONOS: Client = Client { name: "VISIONOS", id: "101", version: "1.02", 
 /// AAC files, with no PO token or cipher.
 const IOS_PRODUCER: Client = Client { name: "IOS_PRODUCER", id: "92", version: "0.147.945", ua: IOS_PRODUCER_UA, model: "iPhone16,2", os: "iPhone", os_version: "18.3.2.22D82" };
 
-async fn player(http: &reqwest::Client, video_id: &str, visitor_data: &str) -> anyhow::Result<Value> {
+pub(crate) async fn player(http: &reqwest::Client, video_id: &str, visitor_data: &str) -> anyhow::Result<Value> {
     player_with(http, video_id, visitor_data, &VISIONOS).await
 }
 

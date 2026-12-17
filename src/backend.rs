@@ -139,6 +139,12 @@ pub enum Req {
     Play { video_id: String, generation: u64, at: std::time::Duration, report: bool, song_of: Option<Track>, song: Option<Box<Track>> },
     /// A video's stream, for showing it: the tallest at most `max_height`.
     VideoStream { video_id: String, max_height: u32 },
+    /// Full YouTube search (`www.youtube.com/youtubei/v1/search`), separate from Music.
+    YouTubeSearch { query: String, filter: crate::youtube::Filter },
+    /// Resolve a pasted YouTube URL or video ID to play (and optionally pop straight into PiP).
+    YouTubeOpen { video_id: String, pip: bool },
+    /// Play a live YouTube HLS stream (muxed MPEG-TS audio + H.264 video).
+    PlayLive { video_id: String, generation: u64, max_height: u32 },
     /// A song's music video, for Now playing's Song/Video switch.
     MusicVideo(Track),
     /// The animated cover standing in for a song's cover, if it has one.
@@ -227,9 +233,10 @@ impl Req {
             Req::Suggestions { .. } => crate::tr!("ui-suggested-songs"),
             Req::Link { .. } => crate::tr!("link-open"),
             Req::PlayCollection { .. } => crate::tr!("settings-playback"),
-            Req::Play { .. } => crate::tr!("settings-playback"),
+            Req::Play { .. } | Req::PlayLive { .. } => crate::tr!("settings-playback"),
             Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } => crate::tr!("settings-playback"),
-            Req::VideoStream { .. } | Req::MusicVideo(_) => crate::tr!("ui-video"),
+            Req::VideoStream { .. } | Req::MusicVideo(_) | Req::YouTubeOpen { .. } => crate::tr!("ui-video"),
+            Req::YouTubeSearch { .. } => crate::tr!("settings-search"),
             Req::Canvas(_) => crate::tr!("settings-animated-covers"),
             Req::Like { .. } | Req::LikeMany { .. } | Req::UnlikeBoth { .. } => crate::tr!("ui-like"),
             Req::Dislike { .. } => crate::tr!("ui-dislike-song"),
@@ -605,6 +612,10 @@ pub enum Resp {
     SearchMore { query: String, scope: ytm::Scope, section: SearchSection, token: String, tracks: Vec<Track>, continuation: Option<String> },
     /// `None`: this video can't be shown; the picture stays.
     VideoStream { video_id: String, max_height: u32, stream: Option<innertube::VideoStream> },
+    YouTubeSearch { query: String, filter: crate::youtube::Filter, results: Vec<crate::youtube::YtVideo>, failed: bool },
+    YouTubeOpen { video: crate::youtube::YtVideo, pip: bool },
+    /// A live stream's audio is running and its video hub is ready to attach a `video::Player`.
+    LiveReady { video_id: String, generation: u64 },
     /// `clip`: the HLS playlist of the song's animated cover; `None`: it has none.
     Canvas { video_id: String, clip: Option<String> },
     /// `Req::SongAlbum`'s answer, when the song has an album.
@@ -1316,6 +1327,8 @@ async fn load_new_playlist<T, F: std::future::Future<Output = anyhow::Result<T>>
     }
 }
 
+type LiveSlot = Arc<std::sync::Mutex<Option<(String, u64, u32, Arc<crate::live::LiveHub>)>>>;
+
 #[derive(Clone)]
 pub struct Backend {
     rt: Arc<Runtime>,
@@ -1333,6 +1346,9 @@ pub struct Backend {
     /// The stream most recently started, kept so a replay of a fully downloaded song
     /// (repeat one, restart) doesn't download it again.
     current: StreamSlot,
+    /// Active live HLS stream's video hub `(video_id, generation, height, hub)` so Now
+    /// playing and PiP can attach/detach video decoding without restarting live audio.
+    live_hub: LiveSlot,
     jsc: Arc<jsc::Solver>,
     /// Whether the signed-in account has Premium; checked once per sign-in. A failed
     /// check is retried no sooner than `PREMIUM_RETRY` later.
@@ -1382,7 +1398,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), live_hub: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -1493,6 +1509,13 @@ impl Backend {
         crate::proxy::http()
     }
 
+    /// Attach a `video::Player` to the currently running live stream for `video_id`, if any.
+    pub fn attach_live(&self, video_id: &str) -> Option<crate::video::Player> {
+        let guard = self.live_hub.lock().unwrap();
+        let (id, _, height, hub) = guard.as_ref()?;
+        (id == video_id).then(|| hub.attach(self.audio.status.clone(), *height))
+    }
+
     pub fn spawn<F: Future<Output = ()> + Send + 'static>(&self, f: F) {
         self.rt.spawn(f);
     }
@@ -1536,7 +1559,11 @@ impl Backend {
     fn send(&self, req: Req, load: Option<u64>) {
         let (what, quiet) = (req.name(), req.quiet());
         let play_gen = match &req {
-            Req::Play { generation, .. } => Some(*generation),
+            Req::Play { generation, .. } | Req::PlayLive { generation, .. } => Some(*generation),
+            _ => None,
+        };
+        let yt_search = match &req {
+            Req::YouTubeSearch { query, filter } => Some((query.clone(), *filter)),
             _ => None,
         };
         let kept = match &req {
@@ -1623,9 +1650,13 @@ impl Backend {
                 this.wake();
             }
             let radio_failed = radio_ask.filter(|_| !matches!(resp, Some(Resp::Radio { .. })));
-            if resp.is_some() || kept.is_some() || radio_failed.is_some() {
+            let yt_failed = yt_search.filter(|_| !matches!(resp, Some(Resp::YouTubeSearch { .. })));
+            if resp.is_some() || kept.is_some() || radio_failed.is_some() || yt_failed.is_some() {
                 if let Some(resp) = resp {
                     let _ = this.tx.send(resp);
+                }
+                if let Some((query, filter)) = yt_failed {
+                    let _ = this.tx.send(Resp::YouTubeSearch { query, filter, results: Vec::new(), failed: true });
                 }
                 if let Some(ask) = radio_failed {
                     let _ = this.tx.send(Resp::RadioFailed { ask });
@@ -2068,6 +2099,25 @@ impl Backend {
                         Resp::PlayError { generation, msg, offer_backup_at: None }
                     }
                 },
+                Req::PlayLive { video_id, generation, max_height } => {
+                    match self.start_live(&video_id, generation, max_height).await {
+                        Ok(()) => Resp::LiveReady { video_id, generation },
+                        Err(e) => {
+                            log::warn!("live {video_id}: {e:#}");
+                            let msg = if unreachable(&e) { crate::tr!("backend-unreachable").to_owned() } else { format!("{e:#}") };
+                            Resp::PlayError { generation, msg, offer_backup_at: None }
+                        }
+                    }
+                }
+                Req::YouTubeSearch { query, filter } => {
+                    let results = crate::youtube::search(&self.http(), &query, filter, api.locale()).await?;
+                    Resp::YouTubeSearch { query, filter, results, failed: false }
+                }
+                Req::YouTubeOpen { video_id, pip } => {
+                    let visitor = api.visitor_data(false).await.unwrap_or_default();
+                    let video = crate::youtube::lookup_video(&self.http(), &video_id, &visitor).await?;
+                    Resp::YouTubeOpen { video, pip }
+                }
                 Req::VideoStream { video_id, max_height } => {
                     let found = async { innertube::video_stream(&self.http(), &video_id, &api.visitor_data(false).await?, max_height.into()).await }.await;
                     if let Err(e) = &found {
@@ -2705,7 +2755,45 @@ impl Backend {
         Ok(())
     }
 
+    async fn start_live(&self, video_id: &str, generation: u64, max_height: u32) -> anyhow::Result<()> {
+        if let Some((_, prev)) = self.current.lock().unwrap().take() {
+            prev.cancel();
+        }
+        *self.live_hub.lock().unwrap() = None;
+        if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
+            return Ok(());
+        }
+        let visitor = self.api.visitor_data(false).await.unwrap_or_default();
+        let shared = Shared::live();
+        let hub = crate::live::LiveHub::new();
+        let (source, height) = crate::live::start(
+            self.http(),
+            video_id.to_owned(),
+            visitor,
+            max_height,
+            self.audio.status.clone(),
+            generation,
+            hub.clone(),
+            shared.clone(),
+        )
+        .await?;
+        if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
+            shared.cancel();
+            return Ok(());
+        }
+        *self.current.lock().unwrap() = Some((video_id.to_owned(), shared.clone()));
+        *self.live_hub.lock().unwrap() = Some((video_id.to_owned(), generation, height, hub));
+        self.audio.send(AudioCmd::Start {
+            generation,
+            decoder: crate::stream::TrackDecoder::Live(Box::new(source)),
+            shared,
+            at: std::time::Duration::ZERO,
+        });
+        Ok(())
+    }
+
     async fn start_playback(&self, listed: &str, song_of: Option<&Track>, carried: Option<Track>, generation: u64, at: std::time::Duration, report: bool) -> anyhow::Result<()> {
+        *self.live_hub.lock().unwrap() = None;
         let t0 = std::time::Instant::now();
         // Skipped past: a wait for its stream ends there.
         let skipped = || self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation;

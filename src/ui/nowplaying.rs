@@ -2086,8 +2086,13 @@ pub(super) fn set_video_quality(app: &mut App, height: u32) {
     }
     app.video_quality = height;
     if let Some((id, player)) = &mut app.video {
+        let id = id.clone();
         *player = None;
-        app.backend.request(crate::backend::Req::VideoStream { video_id: id.clone(), max_height: height });
+        if app.is_live_playing(&id) {
+            app.play_current();
+        } else {
+            app.backend.request(crate::backend::Req::VideoStream { video_id: id, max_height: height });
+        }
     }
 }
 
@@ -2098,7 +2103,12 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
     if app.window_hidden || (app.mini.busy() && !super::mini::video_active()) {
         return None;
     }
-    if app.video.as_ref().is_none_or(|(id, _)| *id != track.id) {
+    if app.is_live_playing(&track.id) {
+        if app.video.as_ref().is_none_or(|(id, p)| *id != track.id || p.is_none()) {
+            let player = app.backend.attach_live(&track.id);
+            app.video = Some((track.id.clone(), player));
+        }
+    } else if app.video.as_ref().is_none_or(|(id, _)| *id != track.id) {
         app.video = Some((track.id.clone(), None));
         app.video_frame = None;
         app.video_content = None;

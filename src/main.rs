@@ -39,7 +39,9 @@ mod scrobble_tests;
 mod login;
 mod link;
 mod listenbrainz;
+mod live;
 mod locale;
+mod youtube;
 mod lyrics;
 mod lyrics_cache;
 #[cfg(target_os = "macos")]

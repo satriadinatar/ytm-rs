@@ -73,3 +73,15 @@ nav-all-downloads = All downloads
 nav-offline-track-missing = File unavailable
 nav-offline-downloads = Songs saved on this computer. They play from their files, so they work offline and without signing in.
 nav-no-downloads = No downloads yet. Download a song from its ⋮ menu, or a whole album or playlist from its page.
+
+# Dedicated YouTube video & live stream browser.
+nav-youtube = YouTube
+yt-subtitle = Watch videos and live streams in Picture in Picture — separate from your music.
+yt-search-hint = Search YouTube or paste a video / live link
+yt-filter-all = All
+yt-filter-live = Live
+yt-mini-pip = Mini PiP
+yt-watch = Watch
+yt-loading = Loading YouTube…
+yt-search-failed = Couldn't load YouTube results. Try again.
+yt-empty-hint = Search any video or live stream above, pick a topic, or paste a YouTube link.
