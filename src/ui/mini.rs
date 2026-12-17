@@ -47,6 +47,10 @@ const STRIP_LYRIC_SIZE_DEFAULT: f32 = 17.0;
 const STRIP_LYRIC_SIZE_MIN: f32 = 12.0;
 const STRIP_LYRIC_SIZE_MAX: f32 = 28.0;
 const STRIP_LYRIC_ANCHOR: f32 = 0.38;
+/// Strip window opacity bounds (percent) when transparent mode is enabled on Windows.
+pub(super) const STRIP_OPACITY_MIN: f32 = 20.0;
+pub(super) const STRIP_OPACITY_MAX: f32 = 100.0;
+const STRIP_OPACITY_DEFAULT: f32 = 55.0;
 /// Kept above other windows until unpinned.
 const PINNED_BY_DEFAULT: bool = true;
 /// What the strip's × does.
@@ -552,13 +556,14 @@ pub enum Layout {
     Blank,
 }
 
-/// The panel open below the strip mini player, if any.
+/// The panel open below or above the strip mini player, if any.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum StripDrawer {
     #[default]
     None,
     UpNext,
     Lyrics,
+    Search,
 }
 
 pub struct Mini {
@@ -656,6 +661,24 @@ pub struct Mini {
     strip_drawer_h: f32,
     /// Font size (points) used in the strip's lyrics drawer.
     strip_lyric_size: f32,
+    /// When enabled, the strip mini player fades to `strip_opacity` while the pointer is away.
+    pub strip_transparent: bool,
+    /// Resting opacity (percent, 20–100) of the strip mini player when `strip_transparent` is on.
+    pub strip_opacity: f32,
+    /// Preview the target opacity live while scrolling the strip's opacity button (app time, s).
+    opacity_preview_until: f64,
+    /// Last layered alpha applied to the Windows strip HWND (`None`: not layered by us).
+    #[cfg(windows)]
+    applied_alpha: Option<u8>,
+    /// Previous foreground HWND captured when the global Quick Search hotkey focused the strip.
+    #[cfg(windows)]
+    prev_foreground: Option<isize>,
+    /// Focus the strip's quick-search box on the next frame (set when opening Search).
+    search_focus: bool,
+    /// Keyboard-highlighted row in the strip's quick-search list.
+    search_sel: Option<usize>,
+    /// Last query explicitly submitted from the strip's quick search (waiting for full results).
+    search_submitted: Option<String>,
     /// The monitor's work area as last seen while the strip showed, in points like the
     /// window's outer rectangle.
     work_area: Option<Rect>,
@@ -756,6 +779,20 @@ impl Mini {
                 .filter(|v| !v.is_nan())
                 .unwrap_or(STRIP_LYRIC_SIZE_DEFAULT)
                 .clamp(STRIP_LYRIC_SIZE_MIN, STRIP_LYRIC_SIZE_MAX),
+            strip_transparent: get("mini_strip_transparent").is_some_and(|v| v == "1"),
+            strip_opacity: get("mini_strip_opacity")
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| !v.is_nan())
+                .unwrap_or(STRIP_OPACITY_DEFAULT)
+                .clamp(STRIP_OPACITY_MIN, STRIP_OPACITY_MAX),
+            opacity_preview_until: f64::NEG_INFINITY,
+            #[cfg(windows)]
+            applied_alpha: None,
+            #[cfg(windows)]
+            prev_foreground: None,
+            search_focus: false,
+            search_sel: None,
+            search_submitted: None,
             work_area: None,
             up_next_lift: None,
             card_at: f64::NEG_INFINITY,
@@ -867,6 +904,58 @@ impl Mini {
         self.drawer != StripDrawer::None
     }
 
+    /// The strip mini player itself is showing (not the pill, not picture in picture, not switching).
+    pub(super) fn strip_showing(&self) -> bool {
+        self.showing() && !pill_active() && !video_active()
+    }
+
+    pub(super) fn toggle_strip_lyrics(&mut self, ctx: &egui::Context) {
+        let next = if self.drawer == StripDrawer::Lyrics { StripDrawer::None } else { StripDrawer::Lyrics };
+        self.set_drawer(ctx, next);
+    }
+
+    pub(super) fn toggle_strip_up_next(&mut self, ctx: &egui::Context) {
+        let next = if self.drawer == StripDrawer::UpNext { StripDrawer::None } else { StripDrawer::UpNext };
+        self.set_drawer(ctx, next);
+    }
+
+    pub(super) fn open_strip_search(&mut self, ctx: &egui::Context) {
+        if self.drawer != StripDrawer::Search {
+            self.set_drawer(ctx, StripDrawer::Search);
+        }
+        self.search_focus = true;
+        self.search_sel = None;
+    }
+
+    pub(super) fn close_strip_drawer(&mut self, ctx: &egui::Context) {
+        if self.drawer_open() {
+            let was_search = self.drawer == StripDrawer::Search;
+            if was_search {
+                ctx.memory_mut(|m| m.surrender_focus(strip_search_input_id()));
+            }
+            self.search_focus = false;
+            self.search_sel = None;
+            self.set_drawer(ctx, StripDrawer::None);
+            #[cfg(windows)]
+            if was_search {
+                self.restore_prev_foreground();
+            }
+        }
+    }
+
+    pub(super) fn toggle_strip_transparent(&mut self) {
+        self.strip_transparent = !self.strip_transparent;
+        if self.strip_transparent && self.strip_opacity >= 99.5 {
+            self.strip_opacity = STRIP_OPACITY_DEFAULT;
+        }
+    }
+
+    pub(super) fn adjust_strip_opacity(&mut self, delta: f32, now: f64) {
+        self.strip_opacity = (self.strip_opacity + delta).round().clamp(STRIP_OPACITY_MIN, STRIP_OPACITY_MAX);
+        self.strip_transparent = self.strip_opacity < 99.5;
+        self.opacity_preview_until = now + 1.2;
+    }
+
     fn adjust_strip_lyric_size(&mut self, delta: f32) {
         self.strip_lyric_size = (self.strip_lyric_size + delta).round().clamp(STRIP_LYRIC_SIZE_MIN, STRIP_LYRIC_SIZE_MAX);
     }
@@ -960,6 +1049,8 @@ impl Mini {
         storage.set_string("mini_pill_opacity", self.pill_opacity.to_string());
         storage.set_string("mini_strip_drawer_h", self.strip_drawer_h.round().to_string());
         storage.set_string("mini_strip_lyric_size", self.strip_lyric_size.round().to_string());
+        storage.set_string("mini_strip_transparent", if self.strip_transparent { "1" } else { "0" }.into());
+        storage.set_string("mini_strip_opacity", self.strip_opacity.round().to_string());
         let strip_key = if pill_active() { "mini_pill_window" } else { "mini_window" };
         // The pill's own corner: the room around it in its window isn't part of its place.
         let strip = self.place.map(|p| if pill_active() { Place { y: p.y + (PILL_PAD * p.scale * p.zoom).round(), ..p } } else { p });
@@ -1153,6 +1244,12 @@ impl Mini {
         // The strip opens without its drawer, at its usual height.
         self.drawer = StripDrawer::None;
         self.drawer_up = false;
+        self.search_focus = false;
+        self.search_sel = None;
+        #[cfg(windows)]
+        {
+            self.prev_foreground = None;
+        }
         if to_mini {
             self.was_maximized = ctx.input(|i| i.viewport().maximized == Some(true));
             if self.was_maximized {
@@ -1278,6 +1375,110 @@ impl Mini {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             if focused {
                 let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+
+    /// Apply or remove Windows layered-window opacity for the strip mini player. When
+    /// transparent mode is enabled, the window fades to `strip_opacity` while the pointer
+    /// is outside it and returns smoothly to 100% on hover or while Quick Search is open.
+    #[cfg(windows)]
+    pub(super) fn sync_opacity(&mut self, ctx: &egui::Context, frame: &eframe::Frame, now: f64) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetCursorPos, GetWindowLongW, GetWindowRect, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowLongW, WS_EX_LAYERED,
+        };
+
+        let Ok(handle) = frame.window_handle() else { return };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else { return };
+        let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
+        let active = self.strip_showing() && self.strip_transparent && self.strip_opacity < 99.5;
+
+        if !active {
+            if self.applied_alpha.take().is_some() {
+                // SAFETY: the app's own window on the UI thread.
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                    let cur = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                    if cur & (WS_EX_LAYERED.0 as i32) != 0 {
+                        SetWindowLongW(hwnd, GWL_EXSTYLE, cur & !(WS_EX_LAYERED.0 as i32));
+                    }
+                }
+            }
+            return;
+        }
+
+        // Physical cursor check works even while another window has focus.
+        let cursor_over = unsafe {
+            let mut pt = POINT::default();
+            let mut rc = RECT::default();
+            GetCursorPos(&mut pt).is_ok()
+                && GetWindowRect(hwnd, &mut rc).is_ok()
+                && pt.x >= rc.left
+                && pt.x < rc.right
+                && pt.y >= rc.top
+                && pt.y < rc.bottom
+        };
+        let previewing = now < self.opacity_preview_until;
+        let solid_now = !previewing
+            && (cursor_over
+                || self.drawer == StripDrawer::Search
+                || egui::Popup::is_any_open(ctx)
+                || ctx.memory(|m| m.top_modal_layer()).is_some());
+        let solid_k = theme::anim_bool(ctx, "mini-strip-solid", solid_now, 0.14).clamp(0.0, 1.0);
+        let rest = (self.strip_opacity / 100.0).clamp(STRIP_OPACITY_MIN / 100.0, 1.0);
+        let alpha = (egui::lerp(rest..=1.0, solid_k) * 255.0).round().clamp(51.0, 255.0) as u8;
+
+        // SAFETY: the app's own window on the UI thread.
+        unsafe {
+            let cur = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let had_layered = cur & (WS_EX_LAYERED.0 as i32) != 0;
+            if !had_layered {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, cur | (WS_EX_LAYERED.0 as i32));
+            }
+            if (!had_layered || self.applied_alpha != Some(alpha))
+                && SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA).is_ok()
+            {
+                self.applied_alpha = Some(alpha);
+            }
+        }
+        // Keep checking the physical pointer while transparent so hovering an unfocused
+        // strip solidifies immediately.
+        ctx.request_repaint_after(Duration::from_millis(80));
+    }
+
+    /// Remember whichever window was in front before the global Quick Search hotkey stole
+    /// focus, then focus the strip so the user can type immediately.
+    #[cfg(windows)]
+    pub(super) fn focus_for_global_search(&mut self, frame: &eframe::Frame) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        let Ok(handle) = frame.window_handle() else { return };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else { return };
+        let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
+        // SAFETY: query foreground window on UI thread.
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.0.is_null() && fg != hwnd {
+            self.prev_foreground = Some(fg.0 as isize);
+        }
+        focus_hwnd(frame);
+    }
+
+    #[cfg(windows)]
+    fn restore_prev_foreground(&mut self) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SetForegroundWindow};
+
+        if let Some(raw) = self.prev_foreground.take() {
+            let prev = HWND(raw as *mut std::ffi::c_void);
+            // SAFETY: checked with `IsWindow` before focusing.
+            unsafe {
+                if IsWindow(Some(prev)).as_bool() {
+                    let _ = SetForegroundWindow(prev);
+                }
             }
         }
     }
@@ -1646,27 +1847,41 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
             icon_at(ui, art.center(), icon::MUSIC, 28.0, theme::text_faint());
         }
     }
-    // The wheel over the cover sets the volume.
-    if !app.mini.swipe_to_corner && !egui::Popup::is_any_open(ui.ctx()) {
-        app.volume_wheel.cover(ui, r, false);
+    let step = 26.0;
+    let count = if own_close_button() {
+        if cfg!(windows) { 7.0 } else { 6.0 }
+    } else if cfg!(windows) {
+        6.0
     } else {
-        app.volume_wheel.cover(ui, art, false);
+        5.0
+    };
+    let opacity_rect = cfg!(windows).then(|| {
+        let idx = if own_close_button() { 6.0 } else { 5.0 };
+        Rect::from_min_size(pos2(r.right() - 6.0 - step * idx - 25.0, r.top() + 6.0), vec2(25.0, 28.0))
+    });
+    let over_opacity = opacity_rect.is_some_and(|op| ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| op.contains(p)));
+    // The wheel over the cover sets the volume (not while scrolling the opacity toggle).
+    if !over_opacity {
+        if !app.mini.swipe_to_corner && !egui::Popup::is_any_open(ui.ctx()) {
+            app.volume_wheel.cover(ui, r, false);
+        } else {
+            app.volume_wheel.cover(ui, art, false);
+        }
     }
 
     // Leave the title the full row until the window controls appear.
     let scope = ui.scope_id();
     // By a key, not the label: the pin's changes, and its focus has to stay.
     let btn_id = move |key: &str| scope.with(("mini-btn", key));
-    let focused = ctx.memory(|m| m.focused()).is_some_and(|f| ["close", "full", "pin", "up-next", "lyrics"].iter().any(|k| btn_id(k) == f));
+    let focused = ctx.memory(|m| m.focused()).is_some_and(|f| ["close", "full", "pin", "up-next", "lyrics", "search", "opacity"].iter().any(|k| btn_id(k) == f));
     let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
     let reveal = theme::anim_bool(&ctx, "mini-btns", over || focused, 0.15);
-    let count = if own_close_button() { 5.0 } else { 4.0 };
 
     // Title and artists.
     let x0 = art.right() + 12.0;
     let x1 = r.right() - 10.0;
     let text_w = (x1 - x0).max(20.0);
-    let title_w = if cfg!(target_os = "macos") && reveal > 0.0 { text_w - 30.0 * count } else { text_w };
+    let title_w = if cfg!(target_os = "macos") && reveal > 0.0 { text_w - step * count } else { text_w };
     let (title, artists) = display_text(track.as_ref(), &mut app.mini.artist_buf);
     let explicit = track.as_ref().is_some_and(|t| t.explicit);
     let tr = super::widgets::title_at(ui, pos2(x0, art.top() + 1.0), title, explicit, theme::semibold(14.5), theme::text(), title_w);
@@ -1676,15 +1891,15 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     text_at(ui, pos2(x0, art.top() + 22.0), artists, theme::regular(12.5), theme::text_dim(), text_w);
 
     if !cfg!(target_os = "macos") {
-        let backdrop = Rect::from_min_max(pos2(r.right() - 6.0 - 30.0 * count - 2.0, r.top() + 2.0), pos2(r.right() - 2.0, r.top() + 38.0));
+        let backdrop = Rect::from_min_max(pos2(r.right() - 6.0 - step * count - 2.0, r.top() + 2.0), pos2(r.right() - 2.0, r.top() + 38.0));
         // Opaque, so the title under it fades out instead of showing through.
         let pill = theme::lerp_color(super::shell::base_color(app), if theme::light() { Color32::WHITE } else { Color32::BLACK }, 0.55);
         ui.painter().rect_filled(backdrop, 9.0, pill.gamma_multiply(reveal));
     }
     let mut bx = r.right() - 6.0;
     let mut top_btn = |ui: &mut Ui, glyph: char, key: &str, name: &str, close: bool, on: bool| -> bool {
-        let b = Rect::from_min_size(pos2(bx - 28.0, r.top() + 6.0), Vec2::splat(28.0));
-        bx -= 30.0;
+        let b = Rect::from_min_size(pos2(bx - 25.0, r.top() + 6.0), vec2(25.0, 28.0));
+        bx -= step;
         let resp = ui.interact(b, btn_id(key), Sense::click());
         let resp = named(resp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
         let down = resp.is_pointer_button_down_on();
@@ -1719,12 +1934,56 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         app.mini.set_pinned(&ctx, !pinned);
     }
     let up_next = app.mini.drawer == StripDrawer::UpNext;
-    if top_btn(ui, icon::LIST_MUSIC, "up-next", crate::tr!("ui-up-next"), false, up_next) {
-        app.mini.set_drawer(&ctx, if up_next { StripDrawer::None } else { StripDrawer::UpNext });
+    if top_btn(ui, icon::LIST_MUSIC, "up-next", &crate::tr!("player-with-shortcut", action = crate::tr!("ui-up-next"), key = "Q"), false, up_next) {
+        app.mini.toggle_strip_up_next(&ctx);
     }
     let lyrics = app.mini.drawer == StripDrawer::Lyrics;
-    if top_btn(ui, icon::MIC_VOCAL, "lyrics", crate::tr!("settings-lyrics"), false, lyrics) {
-        app.mini.set_drawer(&ctx, if lyrics { StripDrawer::None } else { StripDrawer::Lyrics });
+    if top_btn(ui, icon::MIC_VOCAL, "lyrics", &crate::tr!("player-with-shortcut", action = crate::tr!("settings-lyrics"), key = "L"), false, lyrics) {
+        app.mini.toggle_strip_lyrics(&ctx);
+    }
+    let search = app.mini.drawer == StripDrawer::Search;
+    if top_btn(ui, icon::SEARCH, "search", &crate::tr!("player-with-shortcut", action = crate::tr!("settings-search"), key = "Ctrl+K"), false, search) {
+        if search {
+            app.mini.close_strip_drawer(&ctx);
+        } else {
+            app.mini.open_strip_search(&ctx);
+            if app.search_text.trim().is_empty() && app.logged_in {
+                app.suggest_due = Some(now);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let b = Rect::from_min_size(pos2(bx - 25.0, r.top() + 6.0), vec2(25.0, 28.0));
+        let on = app.mini.strip_transparent;
+        let pct = app.mini.strip_opacity.round() as u32;
+        let tip = if on {
+            format!("{} ({pct}%, T)", crate::tr!("settings-mini-strip-transparent"))
+        } else {
+            crate::tr!("player-with-shortcut", action = crate::tr!("settings-mini-strip-transparent"), key = "T")
+        };
+        let resp = ui.interact(b, btn_id("opacity"), Sense::click());
+        let resp = named(resp, &tip).on_hover_text(&tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let down = resp.is_pointer_button_down_on();
+        let h = theme::anim_bool(&ctx, resp.id.with("h"), resp.hovered(), 0.12);
+        if h > 0.0 {
+            ui.painter().rect_filled(b, 6.0, theme::glass(if down { 0.16 } else { 0.10 } * h).gamma_multiply(reveal));
+        }
+        let idle = if on { app.accent_color() } else { theme::text_dim() };
+        let fg = theme::lerp_color(idle, if on { app.accent_color() } else { theme::text() }, h).gamma_multiply(reveal);
+        paint_opacity_icon(ui.painter(), b.center(), if down { 5.5 } else { 6.0 }, fg, on);
+        if resp.has_focus() {
+            ui.painter().rect_stroke(b.shrink(1.0), 6.0, egui::Stroke::new(1.5, theme::text()), egui::StrokeKind::Inside);
+        }
+        if resp.hovered() && reveal > 0.5 {
+            let scroll = super::autoscroll::wheel_y(ui);
+            if scroll != 0.0 {
+                app.mini.adjust_strip_opacity(if scroll > 0.0 { 5.0 } else { -5.0 }, now);
+            }
+        }
+        if resp.clicked() && (reveal > 0.5 || resp.has_focus()) {
+            app.mini.toggle_strip_transparent();
+        }
     }
 
     // One group, centred under the text: like, dislike, previous, play, next, shuffle, volume.
@@ -1840,9 +2099,46 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         match app.mini.drawer {
             StripDrawer::UpNext => up_next_list(app, ui, drawer_area),
             StripDrawer::Lyrics => strip_lyrics(app, ui, drawer_area, now),
+            StripDrawer::Search => strip_search(app, ui, drawer_area, now),
             StripDrawer::None => {}
         }
     }
+}
+
+/// Bring the app's Windows HWND to the foreground (called from a global hotkey where
+/// Windows grants foreground activation permission).
+#[cfg(windows)]
+pub(super) fn focus_hwnd(frame: &eframe::Frame) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow};
+
+    let Ok(handle) = frame.window_handle() else { return };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else { return };
+    let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
+    // SAFETY: the app's own window on the UI thread.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Half-filled contrast circle icon for the strip's transparency toggle.
+#[cfg(windows)]
+fn paint_opacity_icon(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32, on: bool) {
+    painter.circle_stroke(center, radius, egui::Stroke::new(1.4, color));
+    let steps = 12;
+    let mut pts = Vec::with_capacity(steps + 1);
+    let inner = radius - 0.5;
+    for i in 0..=steps {
+        let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / steps as f32);
+        pts.push(center + vec2(a.cos(), a.sin()) * inner);
+    }
+    let fill = if on { color } else { color.gamma_multiply(0.55) };
+    painter.add(egui::Shape::convex_polygon(pts, fill, egui::Stroke::NONE));
 }
 
 /// Whether the strip's drawer should open above the strip (anchoring the strip at the
@@ -1958,6 +2254,403 @@ fn strip_lyrics(app: &mut App, ui: &mut Ui, area: Rect, now: f64) {
     }
     if size_btn(inc_r, "inc", "+", crate::tr!("player-lyrics-larger"), can_inc) {
         app.mini.adjust_strip_lyric_size(1.0);
+    }
+}
+
+fn strip_search_input_id() -> egui::Id {
+    egui::Id::unique("mini-strip-search-input")
+}
+
+#[derive(Clone)]
+enum StripSearchItem {
+    Playable {
+        title: String,
+        subtitle: String,
+        thumbs: Vec<crate::model::Thumb>,
+        target: Box<crate::model::Target>,
+        round: bool,
+        explicit: bool,
+    },
+    Query {
+        text: String,
+        recent: bool,
+    },
+}
+
+fn target_dedup_key(target: &crate::model::Target) -> (&'static str, &str) {
+    match target {
+        crate::model::Target::Song(t) => ("song", &t.id),
+        crate::model::Target::Album(id) => ("album", id),
+        crate::model::Target::Playlist(id) => ("playlist", id),
+        crate::model::Target::Artist(id) => ("artist", id),
+    }
+}
+
+fn step_search_sel(cur: Option<usize>, len: usize, delta: isize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match cur {
+        None if delta > 0 => 0,
+        None => len - 1,
+        Some(i) => (i as isize + delta).rem_euclid(len as isize) as usize,
+    })
+}
+
+fn strip_search_subtitle(kind: &str, detail: &str) -> String {
+    let detail = detail.trim();
+    if detail.is_empty() {
+        return kind.to_owned();
+    }
+    if detail.to_lowercase().starts_with(&kind.to_lowercase()) {
+        detail.to_owned()
+    } else {
+        format!("{kind} · {detail}")
+    }
+}
+
+fn card_kind_label(target: &crate::model::Target) -> &'static str {
+    match target {
+        crate::model::Target::Song(_) => crate::tr!("ui-song"),
+        crate::model::Target::Album(_) => crate::tr!("ui-album"),
+        crate::model::Target::Playlist(_) => crate::tr!("transfer-playlist"),
+        crate::model::Target::Artist(_) => crate::tr!("ui-artist"),
+    }
+}
+
+fn collect_strip_search_items(app: &App, q: &str) -> (Vec<StripSearchItem>, bool) {
+    let mut items = Vec::new();
+    let mut seen: std::collections::HashSet<(&'static str, String)> = std::collections::HashSet::new();
+    let hide_explicit = app.hide_explicit;
+    let push_card = |items: &mut Vec<StripSearchItem>, seen: &mut std::collections::HashSet<(&'static str, String)>, c: &crate::model::Card, kind_override: Option<&str>| {
+        if hide_explicit && matches!(&c.target, crate::model::Target::Song(t) if t.explicit) {
+            return;
+        }
+        let (tag, id) = target_dedup_key(&c.target);
+        if !seen.insert((tag, id.to_owned())) {
+            return;
+        }
+        let explicit = matches!(&c.target, crate::model::Target::Song(t) if t.explicit);
+        let kind = kind_override.unwrap_or_else(|| card_kind_label(&c.target));
+        items.push(StripSearchItem::Playable {
+            title: c.title.clone(),
+            subtitle: strip_search_subtitle(kind, &c.subtitle),
+            thumbs: c.thumbs.clone(),
+            target: Box::new(c.target.clone()),
+            round: c.round,
+            explicit,
+        });
+    };
+    let push_track = |items: &mut Vec<StripSearchItem>, seen: &mut std::collections::HashSet<(&'static str, String)>, t: &crate::model::Track, kind: &str| {
+        if hide_explicit && t.explicit {
+            return;
+        }
+        if !seen.insert(("song", t.id.clone())) {
+            return;
+        }
+        items.push(StripSearchItem::Playable {
+            title: t.title.clone(),
+            subtitle: strip_search_subtitle(kind, &t.artist_line()),
+            thumbs: t.thumbs.clone(),
+            target: Box::new(crate::model::Target::Song(t.clone())),
+            round: false,
+            explicit: t.explicit,
+        });
+    };
+
+    // Show full search results whenever they match the current query (case-insensitively).
+    if !q.is_empty()
+        && let Some(r) = &app.search
+        && r.query.eq_ignore_ascii_case(q)
+    {
+        if let Some(top) = &r.top {
+            push_card(&mut items, &mut seen, top, None);
+        }
+        for t in r.tracks.iter().take(12) {
+            push_track(&mut items, &mut seen, t, crate::tr!("ui-song"));
+        }
+        for c in r.albums.iter().take(4) {
+            push_card(&mut items, &mut seen, c, Some(crate::tr!("ui-album")));
+        }
+        for c in r.playlists.iter().take(4) {
+            push_card(&mut items, &mut seen, c, Some(crate::tr!("transfer-playlist")));
+        }
+        for t in r.videos.iter().take(6) {
+            push_track(&mut items, &mut seen, t, crate::tr!("ui-video"));
+        }
+        for c in r.artists.iter().take(3) {
+            push_card(&mut items, &mut seen, c, Some(crate::tr!("ui-artist")));
+        }
+        return (items, true);
+    }
+
+    // While typing (or empty when signed in), show instant playable hits first, then query suggestions.
+    if app.suggestions.0.eq_ignore_ascii_case(q) {
+        for c in &app.suggestions.2 {
+            push_card(&mut items, &mut seen, c, None);
+        }
+        for s in &app.suggestions.1 {
+            items.push(StripSearchItem::Query { text: s.text.clone(), recent: s.forget.is_some() });
+        }
+    }
+    (items, false)
+}
+
+fn dispatch_strip_target(app: &mut App, target: crate::model::Target, play_next: bool, enqueue: bool) {
+    if play_next {
+        match target {
+            crate::model::Target::Song(t) => app.actions.push(Action::PlayNext(t)),
+            other => app.actions.push(Action::QueueCollection(other, true)),
+        }
+    } else if enqueue {
+        match target {
+            crate::model::Target::Song(t) => app.actions.push(Action::Enqueue(t)),
+            other => app.actions.push(Action::QueueCollection(other, false)),
+        }
+    } else {
+        match target {
+            crate::model::Target::Song(t) => app.actions.push(Action::Open(crate::model::Target::Song(t))),
+            other => app.actions.push(Action::PlayCollection(other, false)),
+        }
+    }
+}
+
+fn submit_strip_query(app: &mut App, q: String) {
+    let q = q.trim().to_owned();
+    if q.is_empty() {
+        return;
+    }
+    app.search_text.clone_from(&q);
+    app.suggest_due = None;
+    app.mini.search_submitted = Some(q.clone());
+    app.mini.search_sel = None;
+    app.loading = true;
+    app.backend.request(app.search_req(&q));
+}
+
+/// The strip's quick search drawer: live suggestions, instant playable hits, and full
+/// search results across songs, albums, playlists, videos, and artists. Playing a result
+/// closes the drawer automatically.
+fn strip_search(app: &mut App, ui: &mut Ui, area: Rect, now: f64) {
+    let ctx = ui.ctx().clone();
+    // Consume list-navigation keys before the TextEdit handles them.
+    let (up, down, enter, shift_enter) = ctx.input_mut(|i| {
+        let up = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+        let down = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+        let shift_enter = i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter);
+        let enter = !shift_enter && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+        (up, down, enter, shift_enter)
+    });
+
+    let inner = area.shrink2(vec2(8.0, 6.0));
+    let bar = Rect::from_min_size(inner.min, vec2(inner.width(), 32.0));
+    ui.painter().rect_filled(bar, 8.0, theme::glass(0.08));
+    ui.painter().rect_stroke(bar, 8.0, egui::Stroke::new(1.0, theme::glass(0.14)), egui::StrokeKind::Inside);
+    icon_at(ui, pos2(bar.left() + 15.0, bar.center().y), icon::SEARCH, 14.0, theme::text_dim());
+
+    let has_text = !app.search_text.is_empty();
+    let clear_w = if has_text { 26.0 } else { 6.0 };
+    let input_rect = Rect::from_min_max(pos2(bar.left() + 28.0, bar.top() + 2.0), pos2(bar.right() - clear_w, bar.bottom() - 2.0));
+    let edit = ui.put(
+        input_rect,
+        egui::TextEdit::singleline(&mut app.search_text)
+            .id(strip_search_input_id())
+            .hint_text(egui::RichText::new(crate::tr!("nav-search-music")).color(theme::text_faint()))
+            .font(theme::regular(13.0))
+            .frame(egui::Frame::NONE)
+            .align(egui::Align2::LEFT_CENTER)
+            .desired_width(input_rect.width()),
+    );
+    if app.mini.search_focus {
+        edit.request_focus();
+        if !app.search_text.is_empty()
+            && let Some(mut state) = egui::TextEdit::load_state(&ctx, edit.id)
+        {
+            let len = app.search_text.chars().count();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(len))));
+            state.store(&ctx, edit.id);
+        }
+        app.mini.search_focus = false;
+    }
+
+    if has_text {
+        let clear_r = Rect::from_min_max(pos2(bar.right() - 26.0, bar.top()), bar.max);
+        let cresp = named(ui.interact(clear_r, ui.scope_id().with("mini-search-clear"), Sense::click()), crate::tr!("nav-clear-search"))
+            .on_hover_text(crate::tr!("nav-clear-search"))
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let ch = theme::anim_bool(&ctx, cresp.id.with("h"), cresp.hovered(), 0.12);
+        icon_at(ui, clear_r.center(), icon::X, 13.0, theme::lerp_color(theme::text_dim(), theme::text(), ch));
+        if cresp.clicked() {
+            app.search_text.clear();
+            app.mini.search_submitted = None;
+            app.mini.search_sel = None;
+            app.suggest_round += 1;
+            app.suggest_due = if app.logged_in { Some(now) } else { None };
+            app.mini.search_focus = true;
+        }
+    }
+
+    if edit.changed() {
+        app.mini.search_submitted = None;
+        app.mini.search_sel = None;
+        app.suggest_round += 1;
+        let q = app.search_text.trim();
+        app.suggest_due = if !q.is_empty() {
+            Some(now + 0.22)
+        } else if app.logged_in {
+            Some(now)
+        } else {
+            None
+        };
+    }
+
+    let q = app.search_text.trim().to_owned();
+    let (items, full_results) = collect_strip_search_items(app, &q);
+    let len = items.len();
+    if let Some(sel) = app.mini.search_sel
+        && sel >= len
+    {
+        app.mini.search_sel = if len > 0 { Some(len - 1) } else { None };
+    }
+    if down {
+        app.mini.search_sel = step_search_sel(app.mini.search_sel, len, 1);
+    }
+    if up {
+        app.mini.search_sel = step_search_sel(app.mini.search_sel, len, -1);
+    }
+
+    let mut activate: Option<(usize, bool, bool)> = None;
+    if enter || shift_enter {
+        if let Some(sel) = app.mini.search_sel.filter(|&i| i < len) {
+            activate = Some((sel, shift_enter, false));
+        } else if let Some(link) = crate::link::parse(&q) {
+            app.actions.push(Action::OpenLink(link, shift_enter));
+            app.mini.close_strip_drawer(&ctx);
+            return;
+        } else if full_results && len > 0 {
+            // Full results for this query are already shown: Enter plays the top hit.
+            activate = Some((0, shift_enter, false));
+        } else if !q.is_empty() {
+            submit_strip_query(app, q.clone());
+        }
+    }
+
+    let list_area = Rect::from_min_max(pos2(inner.left(), bar.bottom() + 6.0), inner.max);
+    if list_area.height() <= 8.0 {
+        return;
+    }
+
+    let waiting = app.loading && app.mini.search_submitted.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&q)) && !full_results;
+    if items.is_empty() {
+        let msg = if waiting {
+            "…"
+        } else if full_results || (!q.is_empty() && app.suggest_due.is_none() && app.suggestions.0.eq_ignore_ascii_case(&q)) {
+            crate::tr!("nav-no-results")
+        } else {
+            crate::tr!("nav-search-music")
+        };
+        text_at(ui, list_area.min + vec2(8.0, 8.0), msg, theme::regular(12.5), theme::text_dim(), list_area.width() - 16.0);
+        return;
+    }
+
+    let moved = ctx.input(|i| i.pointer.delta() != Vec2::ZERO);
+    let mut list = ui.new_child(egui::UiBuilder::new().max_rect(list_area));
+    list.spacing_mut().item_spacing.y = 2.0;
+    egui::ScrollArea::vertical().id_salt("mini-strip-search-list").auto_shrink(false).show(&mut list, |ui| {
+        for (i, item) in items.iter().enumerate() {
+            let row_h = match item {
+                StripSearchItem::Playable { .. } => UP_NEXT_ROW,
+                StripSearchItem::Query { .. } => 30.0,
+            };
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+            let selected = app.mini.search_sel == Some(i);
+            if selected && (up || down) {
+                resp.scroll_to_me(None);
+            }
+            if resp.hovered() && moved {
+                app.mini.search_sel = Some(i);
+            }
+            let pointer_in = ctx.input(|inp| inp.pointer.hover_pos()).is_some_and(|p| rect.contains(p));
+            if selected {
+                ui.painter().rect_filled(rect, 6.0, theme::glass(0.14));
+            } else if pointer_in {
+                ui.painter().rect_filled(rect, 6.0, theme::glass(0.08));
+            }
+
+            match item {
+                StripSearchItem::Playable { title, subtitle, thumbs, round, explicit, .. } => {
+                    let resp = named(resp, &super::widgets::song_name(title, *explicit)).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let art = Rect::from_min_size(rect.min + Vec2::splat(4.0), Vec2::splat(UP_NEXT_ROW - 8.0));
+                    let radius = if *round { art.width() / 2.0 } else { theme::thumb_radius() };
+                    paint_cover(ui, art, thumbs, radius, 1.0);
+
+                    let show_btns = pointer_in || selected;
+                    let btns_w = if show_btns { 56.0 } else { 8.0 };
+                    let x = art.right() + 10.0;
+                    let w = (rect.right() - x - btns_w).max(20.0);
+                    super::widgets::title_at(ui, pos2(x, rect.top() + 4.0), title, *explicit, theme::semibold(12.5), theme::text(), w);
+                    text_at(ui, pos2(x, rect.top() + 21.0), subtitle, theme::regular(11.5), theme::text_dim(), w);
+
+                    let mut btn_clicked = false;
+                    if show_btns {
+                        let q_rect = Rect::from_center_size(pos2(rect.right() - 15.0, rect.center().y), Vec2::splat(24.0));
+                        let n_rect = Rect::from_center_size(pos2(rect.right() - 41.0, rect.center().y), Vec2::splat(24.0));
+                        let small_act = |r: Rect, id_k: &str, glyph: char, label: &str| -> bool {
+                            let bresp = named(ui.interact(r, ui.scope_id().with(("mini-search-act", i, id_k)), Sense::click()), label)
+                                .on_hover_text(label)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let h = theme::anim_bool(&ctx, bresp.id.with("h"), bresp.hovered(), 0.12);
+                            if h > 0.0 {
+                                ui.painter().rect_filled(r, 5.0, theme::glass(0.16 * h));
+                            }
+                            icon_at(ui, r.center(), glyph, 13.0, theme::lerp_color(theme::text_dim(), theme::text(), h));
+                            bresp.clicked()
+                        };
+                        if small_act(n_rect, "next", icon::SKIP_FORWARD, crate::tr!("player-play-next")) {
+                            activate = Some((i, true, false));
+                            btn_clicked = true;
+                        }
+                        if small_act(q_rect, "queue", icon::LIST_PLUS, crate::tr!("ui-add-queue")) {
+                            activate = Some((i, false, true));
+                            btn_clicked = true;
+                        }
+                    }
+                    if resp.clicked() && !btn_clicked {
+                        let shift = ctx.input(|inp| inp.modifiers.shift);
+                        activate = Some((i, shift, false));
+                    }
+                }
+                StripSearchItem::Query { text, recent } => {
+                    let resp = named(resp, text).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let glyph = if *recent { icon::HISTORY } else { icon::SEARCH };
+                    icon_at(ui, pos2(rect.left() + 16.0, rect.center().y), glyph, 13.0, theme::text_dim());
+                    let x = rect.left() + 32.0;
+                    let w = (rect.right() - x - 10.0).max(20.0);
+                    text_at(ui, pos2(x, rect.top() + 7.0), text, theme::regular(12.5), theme::text(), w);
+                    if resp.clicked() {
+                        activate = Some((i, false, false));
+                    }
+                }
+            }
+        }
+    });
+
+    if let Some((idx, play_next, enqueue)) = activate
+        && let Some(item) = items.into_iter().nth(idx)
+    {
+        match item {
+            StripSearchItem::Playable { target, .. } => {
+                dispatch_strip_target(app, *target, play_next, enqueue);
+                // Auto-close after playing (or Shift+Enter); queue icon keeps the list open.
+                if !enqueue {
+                    app.mini.close_strip_drawer(&ctx);
+                }
+            }
+            StripSearchItem::Query { text, .. } => {
+                submit_strip_query(app, text);
+                app.mini.search_focus = true;
+            }
+        }
     }
 }
 
@@ -3906,5 +4599,69 @@ mod tests {
         save_pill(&dir, false).unwrap();
         assert!(!pill_saved(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_quick_search_selection_steps_and_wraps() {
+        assert_eq!(step_search_sel(None, 0, 1), None);
+        assert_eq!(step_search_sel(None, 3, 1), Some(0));
+        assert_eq!(step_search_sel(None, 3, -1), Some(2));
+        assert_eq!(step_search_sel(Some(0), 3, 1), Some(1));
+        assert_eq!(step_search_sel(Some(2), 3, 1), Some(0));
+        assert_eq!(step_search_sel(Some(0), 3, -1), Some(2));
+    }
+
+    #[test]
+    fn strip_quick_search_subtitle_avoids_duplicate_kind_prefix() {
+        assert_eq!(strip_search_subtitle("Song", "NIKI"), "Song · NIKI");
+        assert_eq!(strip_search_subtitle("Song", "Song · NIKI"), "Song · NIKI");
+        assert_eq!(strip_search_subtitle("Artist", ""), "Artist");
+    }
+
+    #[test]
+    fn strip_shortcuts_switch_and_close_drawers() {
+        let ctx = egui::Context::default();
+        let mut mini = Mini::load(|_| None);
+        mini.on = true;
+        assert!(mini.strip_showing());
+
+        mini.open_strip_search(&ctx);
+        assert_eq!(mini.drawer, StripDrawer::Search);
+        assert!(mini.search_focus);
+        assert_eq!(mini.search_sel, None);
+
+        mini.toggle_strip_lyrics(&ctx);
+        assert_eq!(mini.drawer, StripDrawer::Lyrics);
+
+        mini.toggle_strip_up_next(&ctx);
+        assert_eq!(mini.drawer, StripDrawer::UpNext);
+
+        mini.close_strip_drawer(&ctx);
+        assert_eq!(mini.drawer, StripDrawer::None);
+        assert!(!mini.search_focus);
+    }
+
+    #[test]
+    fn strip_opacity_toggles_clamps_and_persists() {
+        let mut mini = Mini::load(|_| None);
+        assert!(!mini.strip_transparent);
+        assert_eq!(mini.strip_opacity, STRIP_OPACITY_DEFAULT);
+
+        mini.toggle_strip_transparent();
+        assert!(mini.strip_transparent);
+        mini.adjust_strip_opacity(-100.0, 1.0);
+        assert_eq!(mini.strip_opacity, STRIP_OPACITY_MIN);
+        assert!(mini.strip_transparent);
+        mini.adjust_strip_opacity(100.0, 2.0);
+        assert_eq!(mini.strip_opacity, STRIP_OPACITY_MAX);
+        assert!(!mini.strip_transparent);
+
+        let loaded = Mini::load(|k| match k {
+            "mini_strip_transparent" => Some("1".to_owned()),
+            "mini_strip_opacity" => Some("45".to_owned()),
+            _ => None,
+        });
+        assert!(loaded.strip_transparent);
+        assert_eq!(loaded.strip_opacity, 45.0);
     }
 }

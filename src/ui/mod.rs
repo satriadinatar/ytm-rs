@@ -2081,7 +2081,7 @@ impl App {
     }
 
     /// The request for a search of everything: the Spotify import's own query goes signed out.
-    fn search_req(&self, q: &str) -> Req {
+    pub(super) fn search_req(&self, q: &str) -> Req {
         if self.xfer.signed_out_query.as_deref() == Some(q) { Req::SearchSignedOut(q.to_owned()) } else { Req::Search(q.to_owned()) }
     }
 
@@ -2555,7 +2555,10 @@ impl eframe::App for App {
         #[cfg(target_os = "macos")]
         self.mini.sync_spaces(frame);
         #[cfg(windows)]
-        self.mini.sync_spaces(ctx, frame);
+        {
+            self.mini.sync_spaces(ctx, frame);
+            self.mini.sync_opacity(ctx, frame, now);
+        }
         self.tray_window(ctx, frame);
         crate::tray::finish_interaction();
         #[cfg(target_os = "macos")]

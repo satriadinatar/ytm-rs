@@ -764,9 +764,16 @@ impl App {
                 i.modifiers.command && i.key_pressed(egui::Key::Q),
                 // The toast's Undo. With Shift it would be redo, which there isn't.
                 !editing && i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
+                // Mini player shortcuts: Quick search (Ctrl+K / Ctrl+F / '/'), Shuffle ('S'), Transparency ('T').
+                !modal_open
+                    && !backup_prompt_open
+                    && ((i.modifiers.command && !i.modifiers.shift && (i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::F)))
+                        || k(egui::Key::Slash)),
+                k(egui::Key::S),
+                k(egui::Key::T),
             )
         });
-        let (space, back, fwd, next, prev, lyr, queue, like, full, esc, vol_up, vol_down, mini, refresh, quit, undo) = i;
+        let (space, back, fwd, next, prev, lyr, queue, like, full, esc, vol_up, vol_down, mini, refresh, quit, undo, mini_search, mini_shuffle, mini_transparent) = i;
         // ← and → seek, unless something on screen has them: a focused widget moves the
         // focus with them (or its cursor, in a text box), and a menu, a dialog or the
         // palette is in front of the player.
@@ -795,6 +802,33 @@ impl App {
         }
         if mini {
             self.actions.push(Action::Mini(!self.mini.target()));
+        }
+        // Strip mini player keyboard shortcuts: Quick search, Lyrics, Up next, Shuffle, Esc.
+        if self.mini.strip_showing() {
+            if mini_search {
+                self.mini.open_strip_search(ctx);
+                if self.search_text.trim().is_empty() && self.logged_in {
+                    self.suggest_due = Some(ctx.input(|i| i.time));
+                }
+            }
+            if lyr {
+                self.mini.toggle_strip_lyrics(ctx);
+            }
+            if queue {
+                self.mini.toggle_strip_up_next(ctx);
+            }
+            if mini_shuffle {
+                self.cycle_shuffle();
+            }
+            #[cfg(windows)]
+            if mini_transparent {
+                self.mini.toggle_strip_transparent();
+            }
+            #[cfg(not(windows))]
+            let _ = mini_transparent;
+            if esc && !egui::Popup::is_any_open(ctx) && ctx.memory(|m| m.top_modal_layer()).is_none() {
+                self.mini.close_strip_drawer(ctx);
+            }
         }
         // The mini player has no pages or now playing to go to, nor does a window on
         // its way back until it's there.

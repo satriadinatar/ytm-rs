@@ -4331,6 +4331,32 @@ fn settings_mini(app: &mut App, ui: &mut Ui) {
                 step_slider_home(ui, &mut app.mini.pill_opacity, (10.0, 100.0, 1.0), Some(10.0), Some(100.0), |v| format!("{}%", v.round() as u32), tr!("settings-mini-pill-opacity"));
             });
         });
+        #[cfg(windows)]
+        {
+            divider(ui);
+            setting_row(ui, tr!("settings-mini-strip-transparent"), Some(tr!("settings-mini-strip-transparent-desc")), |ui| {
+                if toggle(ui, &mut app.mini.strip_transparent, tr!("settings-mini-strip-transparent")).changed()
+                    && app.mini.strip_transparent
+                    && app.mini.strip_opacity >= 99.5
+                {
+                    app.mini.strip_opacity = 55.0;
+                }
+            });
+            if app.mini.strip_transparent {
+                divider(ui);
+                setting_row_wide(ui, tr!("settings-mini-strip-opacity"), Some(tr!("settings-mini-strip-opacity-desc")), SLIDER_W, |ui| {
+                    step_slider_home(
+                        ui,
+                        &mut app.mini.strip_opacity,
+                        (mini::STRIP_OPACITY_MIN, mini::STRIP_OPACITY_MAX, 1.0),
+                        Some(mini::STRIP_OPACITY_MIN),
+                        Some(mini::STRIP_OPACITY_MAX),
+                        |v| format!("{}%", v.round() as u32),
+                        tr!("settings-mini-strip-opacity"),
+                    );
+                });
+            }
+        }
         divider(ui);
         setting_row(ui, tr!("settings-keep-on-top"), Some(tr!("settings-keep-on-top-desc")), |ui| {
             let mut on = app.mini.pinned;

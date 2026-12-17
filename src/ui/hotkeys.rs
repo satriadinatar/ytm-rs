@@ -100,6 +100,25 @@ pub(super) fn poll(app: &mut App, ctx: &egui::Context, frame: &eframe::Frame) {
             Cmd::Recognize => super::recognize::toggle(app),
             Cmd::ToggleWindow => app.toggle_window(ctx),
             Cmd::SwitchDevice => app.toggle_pinned_device(),
+            Cmd::QuickSearch => {
+                if app.mini.strip_showing() {
+                    #[cfg(windows)]
+                    app.mini.focus_for_global_search(frame);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    app.mini.open_strip_search(ctx);
+                    if app.search_text.trim().is_empty() && app.logged_in {
+                        app.suggest_due = Some(ctx.input(|i| i.time));
+                    }
+                } else {
+                    app.show_window(ctx);
+                    #[cfg(windows)]
+                    super::mini::focus_hwnd(frame);
+                    app.np_open = false;
+                    app.search_refocus = true;
+                }
+            }
             Cmd::OpenSettings => {}
         }
     }
