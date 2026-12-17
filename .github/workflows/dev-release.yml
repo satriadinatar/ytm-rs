@@ -1,4 +1,4 @@
-name: Dev Windows Release
+name: Dev Release (Windows, Arch, Debian/RPM)
 
 on:
   push:
@@ -12,6 +12,7 @@ on:
       - "Cargo.lock"
       - "vendor/**"
       - "installer/**"
+      - "linux/**"
       - ".github/workflows/dev-release.yml"
   workflow_dispatch:
     inputs:
@@ -19,6 +20,15 @@ on:
         description: "Release tag name (default: dev-latest)"
         type: string
         default: "dev-latest"
+      platform:
+        description: "Which platform(s) to build"
+        type: choice
+        default: "all"
+        options:
+          - "all"
+          - "windows"
+          - "arch"
+          - "linux"
 
 permissions:
   contents: write
@@ -28,32 +38,49 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-windows:
-    runs-on: windows-latest
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      pkg_version: ${{ steps.meta.outputs.pkg_version }}
+      cargo_ver: ${{ steps.meta.outputs.cargo_ver }}
+      tag: ${{ steps.meta.outputs.tag }}
+      sha: ${{ steps.meta.outputs.sha }}
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 20
+          fetch-depth: 1
 
       - name: Determine release version and tag
         id: meta
-        shell: pwsh
         run: |
-          $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          $shortSha = (git rev-parse --short HEAD).Trim()
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.tag }}".Trim()) {
-            "${{ inputs.tag }}".Trim()
-          } elseif ("${{ github.ref_type }}" -eq "tag") {
-            "${{ github.ref_name }}"
-          } else {
-            "dev-latest"
-          }
-          $ver = "$cargoVer-dev.$shortSha"
-          "version=$ver" >> $env:GITHUB_OUTPUT
-          "cargo_ver=$cargoVer" >> $env:GITHUB_OUTPUT
-          "tag=$tag" >> $env:GITHUB_OUTPUT
-          "sha=$shortSha" >> $env:GITHUB_OUTPUT
-          Write-Host "Building tag=$tag version=$ver"
+          cargo_ver=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          short_sha=$(git rev-parse --short HEAD)
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
+            tag="${{ inputs.tag }}"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            tag="${{ github.ref_name }}"
+          else
+            tag="dev-latest"
+          fi
+          ver="${cargo_ver}-dev.${short_sha}"
+          # Hyphen-free version compatible with Arch pkgver, RPM Version, and Debian Version.
+          pkg_ver="${cargo_ver}.dev.${short_sha}"
+          {
+            echo "version=$ver"
+            echo "pkg_version=$pkg_ver"
+            echo "cargo_ver=$cargo_ver"
+            echo "tag=$tag"
+            echo "sha=$short_sha"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building tag=$tag version=$ver pkg_version=$pkg_ver"
+
+  build-windows:
+    needs: meta
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'windows'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -63,7 +90,7 @@ jobs:
 
       - name: Build release binary (Windows x64)
         env:
-          YTM_VERSION: ${{ steps.meta.outputs.version }}
+          YTM_VERSION: ${{ needs.meta.outputs.version }}
         run: cargo build --release --locked
 
       - name: Install Inno Setup
@@ -72,8 +99,8 @@ jobs:
       - name: Package installer and portable zip
         shell: pwsh
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $cargoVer = "${{ steps.meta.outputs.cargo_ver }}"
+          $tag = "${{ needs.meta.outputs.tag }}"
+          $cargoVer = "${{ needs.meta.outputs.cargo_ver }}"
           New-Item -ItemType Directory -Force installer\Output | Out-Null
 
           # Installer exe (uses Cargo.toml numeric version for Windows FileVersion compatibility).
@@ -94,43 +121,191 @@ jobs:
           # Standalone exe copy for quick drop-in replacement.
           Copy-Item target\release\ytm-rs.exe "installer\Output\ytm-rs.exe" -Force
 
+      - uses: actions/upload-artifact@v5
+        with:
+          name: dev-windows-x64
+          path: |
+            installer/Output/ytm-rs.exe
+            installer/Output/ytm-rs-portable-${{ needs.meta.outputs.tag }}-windows-x64.zip
+            installer/Output/ytm-rs-setup-${{ needs.meta.outputs.tag }}-windows-x64.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  build-linux:
+    needs: meta
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'linux'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dev-linux-x86_64
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libxdo-dev libayatana-appindicator3-dev libdbus-1-dev \
+            dpkg-dev nasm
+
+      - name: Build release binary (Linux x86_64)
+        env:
+          YTM_VERSION: ${{ needs.meta.outputs.version }}
+        run: cargo build --release --locked
+
+      - name: Verify OpenSSL is vendored
+        run: |
+          needed=$(readelf -d target/release/ytm-rs)
+          ! grep -E 'NEEDED.*lib(ssl|crypto)' <<< "$needed"
+
+      - name: Package .deb, .rpm, and portable tarball
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          PKG_VERSION: ${{ needs.meta.outputs.pkg_version }}
+        run: |
+          mkdir -p release-out deb-out rpm-out
+
+          # Debian / Ubuntu .deb
+          sh linux/deb.sh target/release/ytm-rs "$PKG_VERSION" deb-out
+          cp "deb-out/ytm-rs_${PKG_VERSION}_amd64.deb" \
+             "release-out/ytm-rs-${TAG}-linux-amd64.deb"
+
+          # Fedora / openSUSE .rpm (built and verified inside fedora:latest)
+          docker run --rm -v "$PWD:/src" -w /src fedora:latest \
+            sh -c 'dnf install -yq rpm-build && sh linux/rpm.sh target/release/ytm-rs "$0" rpm-out' "$PKG_VERSION"
+          docker run --rm -v "$PWD/rpm-out:/out:ro" fedora:latest \
+            sh -c 'dnf install -yq /out/*.rpm && libs=$(ldd /usr/lib/ytm-rs/ytm-rs) && ! echo "$libs" | grep "not found"'
+          cp "rpm-out/ytm-rs-${PKG_VERSION}-1.x86_64.rpm" \
+             "release-out/ytm-rs-${TAG}-linux-x86_64.rpm"
+
+          # Portable Linux tarball
+          pdir="ytm-rs-portable-${TAG}-linux-x86_64"
+          mkdir -p "release-out/$pdir"
+          cp target/release/ytm-rs linux/portable.txt README.md LICENSE linux/LICENSE-openssl.txt "release-out/$pdir/"
+          chmod 755 "release-out/$pdir/ytm-rs"
+          tar -czf "release-out/${pdir}.tar.gz" -C release-out "$pdir"
+          rm -rf "release-out/$pdir"
+
+          ls -lh release-out/
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: dev-linux-x86_64
+          path: |
+            release-out/ytm-rs-${{ needs.meta.outputs.tag }}-linux-amd64.deb
+            release-out/ytm-rs-${{ needs.meta.outputs.tag }}-linux-x86_64.rpm
+            release-out/ytm-rs-portable-${{ needs.meta.outputs.tag }}-linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  build-arch:
+    needs: meta
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'arch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Prepare Cargo cache directory
+        run: mkdir -p .cargo-home
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            .cargo-home/registry/index/
+            .cargo-home/registry/cache/
+            .cargo-home/git/db/
+            target/
+          key: dev-arch-x86_64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            dev-arch-x86_64-
+
+      - name: Build Arch / CachyOS package in archlinux:latest
+        env:
+          YTM_VERSION: ${{ needs.meta.outputs.version }}
+          PKG_VERSION: ${{ needs.meta.outputs.pkg_version }}
+        run: |
+          docker run --rm \
+            -v "$PWD:/src" -w /src \
+            -e CARGO_HOME=/src/.cargo-home \
+            -e YTM_VERSION \
+            archlinux:latest bash linux/arch.sh "$PKG_VERSION"
+
+      - name: Package Arch pacman (.pkg.tar.zst) and portable tarball
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          PKG_VERSION: ${{ needs.meta.outputs.pkg_version }}
+        run: |
+          mkdir -p release-out
+
+          # Stable rolling filename for pacman -U.
+          cp "out/ytm-rs-${PKG_VERSION}-1-x86_64.pkg.tar.zst" \
+             "release-out/ytm-rs-${TAG}-arch-x86_64.pkg.tar.zst"
+
+          # Portable Arch/CachyOS tarball (run directly without pacman install).
+          pdir="ytm-rs-portable-${TAG}-arch-x86_64"
+          mkdir -p "release-out/$pdir"
+          cp target/release/ytm-rs linux/portable.txt README.md LICENSE linux/LICENSE-openssl.txt "release-out/$pdir/"
+          chmod 755 "release-out/$pdir/ytm-rs"
+          tar -czf "release-out/${pdir}.tar.gz" -C release-out "$pdir"
+          rm -rf "release-out/$pdir"
+
+          ls -lh release-out/
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: dev-arch-x86_64
+          path: |
+            release-out/ytm-rs-${{ needs.meta.outputs.tag }}-arch-x86_64.pkg.tar.zst
+            release-out/ytm-rs-portable-${{ needs.meta.outputs.tag }}-arch-x86_64.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    needs: [meta, build-windows, build-linux, build-arch]
+    if: >-
+      always() && !cancelled() &&
+      (needs.build-windows.result == 'success' || needs.build-linux.result == 'success' || needs.build-arch.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 20
+
+      - uses: actions/download-artifact@v5
+        with:
+          path: release-files
+          merge-multiple: true
+          pattern: "dev-*"
+
       - name: Publish GitHub Release
-        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          SHA: ${{ needs.meta.outputs.sha }}
+          VER: ${{ needs.meta.outputs.version }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $sha = "${{ steps.meta.outputs.sha }}"
-          $ver = "${{ steps.meta.outputs.version }}"
-          $commits = (git log -n 10 --pretty=format:"- %h %s" | Out-String).Trim()
-          $notes = @(
-            "Automated Windows x64 dev build (``$ver``, commit ``$sha``).",
-            "",
-            "### Recent commits",
-            $commits
-          ) -join "`n"
-          $notesFile = "installer\Output\release-notes.md"
-          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
+          ls -lh release-files
+          commits=$(git log -n 10 --pretty=format:"- %h %s")
+          {
+            printf 'Automated dev build (`%s`, commit `%s`).\n\n' "$VER" "$SHA"
+            printf '### Install on Linux\n'
+            printf -- '- **Arch / CachyOS:** `sudo pacman -U ytm-rs-%s-arch-x86_64.pkg.tar.zst`\n' "$TAG"
+            printf -- '- **Debian / Ubuntu:** `sudo apt install ./ytm-rs-%s-linux-amd64.deb`\n' "$TAG"
+            printf -- '- **Fedora / openSUSE:** `sudo dnf install ./ytm-rs-%s-linux-x86_64.rpm`\n\n' "$TAG"
+            printf '### Recent commits\n%s\n' "$commits"
+          } > release-notes.md
 
-          $assets = @(
-            "installer\Output\ytm-rs.exe",
-            "installer\Output\ytm-rs-portable-$tag-windows-x64.zip",
-            "installer\Output\ytm-rs-setup-$tag-windows-x64.exe"
-          )
-
-          # Update the rolling release if the tag already exists; otherwise create it.
-          $exists = $false
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) { $exists = $true }
-
-          if ($exists) {
-            git tag -f $tag
-            git push -f origin "refs/tags/$tag"
-            gh release edit $tag --title "Dev Build ($tag - $sha)" --notes-file $notesFile --prerelease
-            if ($LASTEXITCODE) { exit 1 }
-            gh release upload $tag @assets --clobber
-            if ($LASTEXITCODE) { exit 1 }
-          } else {
-            gh release create $tag @assets --title "Dev Build ($tag - $sha)" --notes-file $notesFile --prerelease --target "${{ github.sha }}"
-            if ($LASTEXITCODE) { exit 1 }
-          }
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            git tag -f "$TAG"
+            git push -f origin "refs/tags/$TAG"
+            gh release edit "$TAG" --title "Dev Build ($TAG - $SHA)" --notes-file release-notes.md --prerelease
+            gh release upload "$TAG" release-files/* --clobber
+          else
+            gh release create "$TAG" release-files/* --title "Dev Build ($TAG - $SHA)" --notes-file release-notes.md --prerelease --target "${{ github.sha }}"
+          fi
