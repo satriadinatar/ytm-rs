@@ -1,0 +1,136 @@
+name: Dev Windows Release
+
+on:
+  push:
+    branches: ["dev"]
+    paths:
+      - "src/**"
+      - "assets/**"
+      - "locales/**"
+      - "build.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "vendor/**"
+      - "installer/**"
+      - ".github/workflows/dev-release.yml"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (default: dev-latest)"
+        type: string
+        default: "dev-latest"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dev-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 20
+
+      - name: Determine release version and tag
+        id: meta
+        shell: pwsh
+        run: |
+          $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $shortSha = (git rev-parse --short HEAD).Trim()
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.tag }}".Trim()) {
+            "${{ inputs.tag }}".Trim()
+          } elseif ("${{ github.ref_type }}" -eq "tag") {
+            "${{ github.ref_name }}"
+          } else {
+            "dev-latest"
+          }
+          $ver = "$cargoVer-dev.$shortSha"
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "cargo_ver=$cargoVer" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "sha=$shortSha" >> $env:GITHUB_OUTPUT
+          Write-Host "Building tag=$tag version=$ver"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dev-windows-x64
+
+      - name: Build release binary (Windows x64)
+        env:
+          YTM_VERSION: ${{ steps.meta.outputs.version }}
+        run: cargo build --release --locked
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Package installer and portable zip
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $cargoVer = "${{ steps.meta.outputs.cargo_ver }}"
+          New-Item -ItemType Directory -Force installer\Output | Out-Null
+
+          # Installer exe (uses Cargo.toml numeric version for Windows FileVersion compatibility).
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$cargoVer" installer\ytm-rs.iss
+          if ($LASTEXITCODE) { exit 1 }
+          $builtSetup = "installer\Output\ytm-rs-setup-$cargoVer.exe"
+          $setupOut = "installer\Output\ytm-rs-setup-$tag-windows-x64.exe"
+          Move-Item $builtSetup $setupOut -Force
+
+          # Portable zip (exe + portable.txt marker + README + LICENSE).
+          $portableDir = "installer\Output\portable"
+          New-Item -ItemType Directory -Force $portableDir | Out-Null
+          Copy-Item target\release\ytm-rs.exe, installer\portable.txt, README.md, LICENSE $portableDir -Force
+          $zipOut = "installer\Output\ytm-rs-portable-$tag-windows-x64.zip"
+          & "$env:SystemRoot\System32\tar.exe" -a -c -f $zipOut -C $portableDir ytm-rs.exe portable.txt README.md LICENSE
+          if ($LASTEXITCODE) { exit 1 }
+
+          # Standalone exe copy for quick drop-in replacement.
+          Copy-Item target\release\ytm-rs.exe "installer\Output\ytm-rs.exe" -Force
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $sha = "${{ steps.meta.outputs.sha }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $commits = (git log -n 10 --pretty=format:"- %h %s" | Out-String).Trim()
+          $notes = @(
+            "Automated Windows x64 dev build (``$ver``, commit ``$sha``).",
+            "",
+            "### Recent commits",
+            $commits
+          ) -join "`n"
+          $notesFile = "installer\Output\release-notes.md"
+          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
+
+          $assets = @(
+            "installer\Output\ytm-rs.exe",
+            "installer\Output\ytm-rs-portable-$tag-windows-x64.zip",
+            "installer\Output\ytm-rs-setup-$tag-windows-x64.exe"
+          )
+
+          # Update the rolling release if the tag already exists; otherwise create it.
+          $exists = $false
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+
+          if ($exists) {
+            git tag -f $tag
+            git push -f origin "refs/tags/$tag"
+            gh release edit $tag --title "Dev Build ($tag - $sha)" --notes-file $notesFile --prerelease
+            if ($LASTEXITCODE) { exit 1 }
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE) { exit 1 }
+          } else {
+            gh release create $tag @assets --title "Dev Build ($tag - $sha)" --notes-file $notesFile --prerelease --target "${{ github.sha }}"
+            if ($LASTEXITCODE) { exit 1 }
+          }
