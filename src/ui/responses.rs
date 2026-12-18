@@ -50,7 +50,12 @@ impl App {
                     if self.repeats_one() {
                         self.play_current();
                     } else {
+                        let before = self.generation;
                         self.next();
+                        // Nothing started (the last song, or only hidden ones after it).
+                        if self.generation == before {
+                            self.park_at_start();
+                        }
                         // The last song ran out: radio's next songs carry on when they come.
                         self.ended = self.queue.at_end() && !self.buffering;
                         if self.ended {
@@ -372,6 +377,9 @@ impl App {
                 // shows where it now belongs, and one unpinned that isn't played anymore goes.
                 if self.page == Page::Home && !self.home_mood {
                     self.request_home(None);
+                } else {
+                    // Picked up by the next visit to Home.
+                    self.home_stale = true;
                 }
             }
             Resp::Suggest { query, round, terms, mut hits } => {
@@ -586,6 +594,22 @@ impl App {
                 if self.playing_id() == Some(video_id.as_str()) {
                     log::info!("sponsorblock: {} segment(s) for {video_id}", segments.len());
                     self.segments = Some((video_id, segments));
+                }
+            }
+            Resp::Heatmap { video_id, heatmap } => {
+                match heatmap {
+                    Ok(heatmap) => {
+                        match &heatmap {
+                            Some(h) => log::info!("most replayed {video_id}: {:.0} s, peak {:?}", h.secs, h.peak.map(|p| (p * h.secs).round())),
+                            None => log::info!("most replayed {video_id}: none"),
+                        }
+                        self.heatmaps.insert(video_id, heatmap);
+                    }
+                    // Asked again the next time it plays.
+                    Err(e) => {
+                        log::warn!("most replayed {video_id}: {e}");
+                        self.heatmaps.remove(&video_id);
+                    }
                 }
             }
             Resp::LyricsExtras { video_id, source, target, extras, generation } => {
@@ -1070,6 +1094,7 @@ impl App {
             picks_expanded: false,
         });
         self.home_loading = false;
+        self.home_stale = false;
         if self.page == Page::Home {
             self.loading = false;
         }
@@ -1292,6 +1317,10 @@ impl App {
                 self.skip_streak = 0;
                 // The last song: radio's next songs, when they come, go on from it.
                 self.ended = !has_next;
+                // A guest's song is the room's to start again (`jam::sync`).
+                if self.ended && !self.jam.guest() {
+                    self.park_at_start();
+                }
                 self.toast(crate::tr!("status-track-failed", title = title.as_str(), reason = reason));
             }
         }

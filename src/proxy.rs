@@ -77,6 +77,16 @@ pub fn active() -> &'static Setting {
     ACTIVE.get_or_init(Setting::default)
 }
 
+/// Whether `s` routes traffic through an external proxy: a custom address, Windows'
+/// proxy setting, or `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` in the environment.
+fn has_proxy(s: &Setting) -> bool {
+    match s {
+        Setting::Off => false,
+        Setting::Custom(_) => s.resolve().is_some(),
+        Setting::System => s.resolve().is_some() || env_proxy_any().is_some(),
+    }
+}
+
 /// Whether requests go through a proxy this run: one set here, or the system's.
 pub fn in_use() -> bool {
     match active() {
@@ -84,6 +94,12 @@ pub fn in_use() -> bool {
         Setting::System => system().is_some(),
         Setting::Off => false,
     }
+}
+
+/// Whether custom DNS-over-HTTPS is in effect this run (enabled and not superseded by
+/// an external proxy).
+pub fn dns_active() -> bool {
+    !has_proxy(active()) && crate::dns::in_use()
 }
 
 pub fn load(data_dir: &Path) -> Setting {
@@ -162,6 +178,7 @@ pub fn redact(u: &url::Url) -> String {
 /// Use rustls with post-quantum TLS 1.3 (`X25519MLKEM768`) and the Windows root
 /// certificate store, with session resumption disabled so cached `kx_hint` values from
 /// classical servers never downgrade subsequent connections to a single-segment ClientHello.
+/// (Local fork only: not part of the upstream DoH pull request.)
 #[cfg(windows)]
 fn windows_tls_config() -> rustls::ClientConfig {
     static CONFIG: OnceLock<rustls::ClientConfig> = OnceLock::new();
@@ -226,6 +243,36 @@ fn waits(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         .read_timeout(Duration::from_secs(30))
 }
 
+/// Google's "unusual traffic" check (`google.com/sorry/…`), where it sends an address it
+/// flags. Followed without its cookies, it only redirects back and forth until the
+/// redirect limit (#1100), so the client stops there and says what it is.
+#[derive(Debug)]
+pub struct BotCheck;
+
+impl std::fmt::Display for BotCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::tr!("backend-bot-check"))
+    }
+}
+
+impl std::error::Error for BotCheck {}
+
+/// Whether `u` is Google's bot check (see [`BotCheck`]).
+fn is_bot_check(u: &url::Url) -> bool {
+    let host = u.host_str().unwrap_or_default();
+    (host == "google.com" || host.ends_with(".google.com")) && (u.path() == "/sorry" || u.path().starts_with("/sorry/"))
+}
+
+/// Whether a request failed at Google's bot check: `e` or what it came from is [`BotCheck`].
+pub fn hit_bot_check(e: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(e), |e| e.source()).any(|e| e.is::<BotCheck>())
+}
+
+/// reqwest's own redirects (up to 10), except into the bot check.
+fn redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|a| if is_bot_check(a.url()) { a.error(BotCheck) } else { reqwest::redirect::Policy::default().redirect(a) })
+}
+
 fn build_for(n: u32) -> reqwest::Client {
     let b = match (n, active().resolve()) {
         (1.., Some(mut p)) => {
@@ -236,6 +283,7 @@ fn build_for(n: u32) -> reqwest::Client {
         _ => apply(reqwest::Client::builder()),
     };
     waits(b)
+        .redirect(redirects())
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36")
         .build()
         .unwrap_or_default()
@@ -295,7 +343,7 @@ fn apply_with(b: reqwest::ClientBuilder, s: &Setting, dns: Option<crate::dns::Re
     };
     // When an external proxy is active, the proxy resolves target hostnames itself;
     // otherwise attach our custom DoH resolver if one is configured.
-    if s.resolve().is_none()
+    if !has_proxy(s)
         && let Some(r) = dns
     {
         b.dns_resolver(std::sync::Arc::new(r))
@@ -328,7 +376,7 @@ pub fn needs_relay() -> bool {
         _ if cfg!(target_os = "linux") => webkit_proxy(),
         _ => None,
     };
-    p.is_some_and(|p| !p.username().is_empty() || p.scheme().starts_with("socks") || p.scheme() == "https") || (!in_use() && crate::dns::in_use())
+    p.is_some_and(|p| !p.username().is_empty() || p.scheme().starts_with("socks") || p.scheme() == "https") || dns_active()
 }
 
 /// The proxy a WebKitGTK window is told. A system one that's `https://`, or that
@@ -381,7 +429,6 @@ async fn relay_one(client: &mut TcpStream) -> anyhow::Result<()> {
         anyhow::bail!("{method} isn't CONNECT");
     }
     let (host, port) = target.rsplit_once(':').ok_or_else(|| anyhow::anyhow!("bad target {target}"))?;
-    let host = host.trim_start_matches('[').trim_end_matches(']');
     let mut upstream = match connect(host, port.parse()?).await {
         Ok(s) => s,
         Err(e) => {
@@ -433,7 +480,7 @@ pub fn webview(b: wry::WebViewBuilder<'_>, unbound: bool) -> wry::WebViewBuilder
 pub fn ytdlp_args() -> Vec<String> {
     match (active(), active().resolve()) {
         (_, Some(p)) if !has_login(&p) => vec!["--proxy".into(), p.to_string()],
-        (_, None) if crate::dns::in_use() => match RELAY.get() {
+        (_, None) if dns_active() => match RELAY.get() {
             Some(port) => vec!["--proxy".into(), format!("http://127.0.0.1:{port}")],
             None if matches!(active(), Setting::Off) => vec!["--proxy".into(), String::new()],
             None => vec![],
@@ -474,7 +521,8 @@ pub async fn connect(host: &str, port: u16) -> anyhow::Result<TcpStream> {
             }
             return Err(last_err.map(anyhow::Error::from).unwrap_or_else(|| anyhow::anyhow!("no reachable address for {host}")));
         }
-        return Ok(TcpStream::connect((host, port)).await?);
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        return Ok(TcpStream::connect((bare, port)).await?);
     };
     let (ph, pp) = (p.host_str().unwrap_or_default().to_owned(), p.port_or_known_default().unwrap_or(8080));
     let mut s = TcpStream::connect((ph.as_str(), pp)).await?;
@@ -569,11 +617,16 @@ fn percent(s: &str) -> String {
     url::form_urlencoded::parse(format!("x={s}").as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default()
 }
 
-/// `HTTPS_PROXY`/`HTTP_PROXY`, which reqwest honours by itself; Listen together reads them here.
+/// `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`, which reqwest honours by itself; Listen together
+/// and `has_proxy` read them here.
 fn env_proxy() -> Option<url::Url> {
     if matches!(active(), Setting::Off) {
         return None;
     }
+    env_proxy_any()
+}
+
+fn env_proxy_any() -> Option<url::Url> {
     env_var(&["HTTPS_PROXY", "https_proxy"]).or_else(|| env_var(&["HTTP_PROXY", "http_proxy"])).or_else(|| env_var(&["ALL_PROXY", "all_proxy"]))
 }
 
@@ -631,16 +684,19 @@ pub async fn test(s: &Setting, dns: &crate::dns::Setting) -> anyhow::Result<Dura
     if let Setting::Custom(u) = s {
         parse(u)?;
     }
-    let resolver = crate::dns::resolver_for(dns)?;
+    let effective_proxy = s.resolve().or_else(|| matches!(s, Setting::System).then(env_proxy_any).flatten());
+    let resolver = if effective_proxy.is_some() { None } else { crate::dns::resolver_for(dns)? };
     // As long as the app itself would wait, so a slow line that works isn't failed here.
-    let http = apply_with(reqwest::Client::builder().connect_timeout(CONNECT).timeout(CONNECT + Duration::from_secs(5)), s, resolver).build()?;
+    let testing_dns = resolver.is_some();
+    let http = apply_with(reqwest::Client::builder().connect_timeout(CONNECT).timeout(CONNECT + Duration::from_secs(5)).redirect(redirects()), s, resolver).build()?;
     let t0 = Instant::now();
     if let Err(e) = http.get("https://music.youtube.com/generate_204").send().await.and_then(|r| r.error_for_status()) {
-        anyhow::bail!(plain(e.without_url(), s.resolve().as_ref()));
+        anyhow::ensure!(!hit_bot_check(&e), BotCheck);
+        anyhow::bail!(plain(e.without_url(), s.resolve().as_ref(), testing_dns));
     }
     let took = t0.elapsed();
     // Reaching YouTube isn't enough: where the proxy comes out, YouTube Music must be offered.
-    if !crate::ytmapi::offered_through(&http).await {
+    if !crate::ytmapi::offered(&http).await? {
         let tor = s.resolve().is_some_and(|p| p.scheme().starts_with("socks") && p.username().is_empty());
         anyhow::ensure!(tor, "it connects, but YouTube Music isn't available where this proxy comes out. Try a server in another country.");
         log::info!("proxy test: this exit isn't offered YouTube Music; the app switches exits by itself");
@@ -648,26 +704,33 @@ pub async fn test(s: &Setting, dns: &crate::dns::Setting) -> anyhow::Result<Dura
     Ok(took)
 }
 
-/// The usual ways a connection test fails, said plainly.
-fn plain(e: reqwest::Error, proxy: Option<&url::Url>) -> String {
+/// The usual ways a proxy (or DoH) test fails, said plainly.
+fn plain(e: reqwest::Error, proxy: Option<&url::Url>, testing_dns: bool) -> String {
     let mut chain = e.to_string();
     let mut src = std::error::Error::source(&e);
     while let Some(s) = src {
         chain += &format!(": {s}");
         src = s.source();
     }
-    let Some(proxy) = proxy else {
+    let lower = chain.to_lowercase();
+    if testing_dns
+        && (lower.contains("doh")
+            || lower.contains("dns-over-https")
+            || lower.contains("dns server")
+            || lower.contains("dns response")
+            || lower.contains("no dns records")
+            || lower.contains("non-https"))
+    {
         return chain;
-    };
-    let chain = chain.to_lowercase();
-    let at = format!("{}:{}", proxy.host_str().unwrap_or_default(), proxy.port_or_known_default().unwrap_or(0));
-    if chain.contains("10061") || chain.contains("refused") {
+    }
+    let at = proxy.map(|p| format!("{}:{}", p.host_str().unwrap_or_default(), p.port_or_known_default().unwrap_or(0))).unwrap_or_default();
+    if lower.contains("10061") || lower.contains("refused") {
         crate::tr!("settings-proxy-not-answering", address = at)
-    } else if e.is_timeout() || chain.contains("timed out") {
+    } else if e.is_timeout() || lower.contains("timed out") {
         crate::tr!("settings-proxy-timed-out").to_owned()
-    } else if chain.contains("407") || chain.contains("authentication") || chain.contains("auth") {
+    } else if lower.contains("407") || lower.contains("authentication") || lower.contains("auth") {
         crate::tr!("settings-proxy-sign-in-refused").to_owned()
-    } else if chain.contains("dns") || chain.contains("resolve") || chain.contains("11001") {
+    } else if lower.contains("dns") || lower.contains("resolve") || lower.contains("11001") {
         crate::tr!("settings-proxy-not-found").to_owned()
     } else {
         e.to_string()
@@ -695,6 +758,50 @@ mod tests {
         let e = http.get("http://music.youtube.test/").send().await.unwrap_err();
         let chain = format!("{:?}", anyhow::Error::new(e));
         assert!(chain.contains("looked up"), "{chain}");
+    }
+
+    #[test]
+    fn knows_googles_bot_check() {
+        let check = |u: &str| is_bot_check(&url::Url::parse(u).unwrap());
+        assert!(check("https://www.google.com/sorry/index?continue=https://music.youtube.com/&q=x"));
+        assert!(check("https://google.com/sorry"));
+        assert!(check("https://ipv4.google.com/sorry/index"));
+        // Not the check: other paths, other hosts, hosts dressed up as Google.
+        assert!(!check("https://www.google.com/search?q=sorry"));
+        assert!(!check("https://www.google.com/sorrynotsorry"));
+        assert!(!check("https://music.youtube.com/sorry/index"));
+        assert!(!check("https://google.com.example.org/sorry/index"));
+        assert!(!check("https://notgoogle.com/sorry/index"));
+    }
+
+    /// One answer from a server on this machine: `response`, whatever is asked.
+    async fn serve_once(response: &'static str) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let _ = s.read(&mut buf).await;
+            let _ = s.write_all(response.as_bytes()).await;
+        });
+        addr
+    }
+
+    /// A redirect into the bot check stops there as a [`BotCheck`] (#1100), without
+    /// asking Google; other redirects are followed as before.
+    #[tokio::test]
+    async fn stops_at_the_bot_check() {
+        let client = || reqwest::Client::builder().no_proxy().redirect(redirects()).build().unwrap();
+        let addr = serve_once("HTTP/1.1 302 Found\r\nLocation: https://www.google.com/sorry/index?continue=https://music.youtube.com/&q=token\r\nContent-Length: 0\r\n\r\n").await;
+        let e = client().get(format!("http://{addr}/")).send().await.unwrap_err();
+        assert!(hit_bot_check(&e), "{e:?}");
+
+        let end = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let to_end: &'static str = format!("HTTP/1.1 302 Found\r\nLocation: http://{end}/\r\nContent-Length: 0\r\n\r\n").leak();
+        let addr = serve_once(to_end).await;
+        let resp = client().get(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(resp.text().await.unwrap(), "ok");
     }
 
     #[test]

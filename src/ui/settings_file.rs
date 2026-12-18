@@ -21,7 +21,7 @@ pub const KEYS: &[&str] = &[
     "autoplay", "double_click_to_play", "smart_shuffle", "shuffle_unplayed_albums", "normalize", "log_volume", "volume_step", "pause_fade", "skip_silence",
     "pick_up_queue", "resume_on_open", "keep_screen_on", "high_quality", "backup_stream", "play_songs", "show_video", "video_quality",
     "video_fill", "ambient_light", "animated_covers", "sponsorblock", "gapless", "crossfade", "crossfade_secs", "crossfade_style",
-    "crossfade_skips", "eq", "eq_gains", "eq_no_clip", "crossfeed", "mono", "balance", "tempo", "keep_pitch", "reverb_room",
+    "crossfade_skips", "eq", "eq_gains", "eq_no_clip", "crossfeed", "mono", "balance", "tempo", "keep_pitch", "reverb_room", "sing_on", "sing_level", "sing_model",
     // Content
     "hide_search_videos", "home_videos", "home_video_widescreen", "hide_explicit", "playlist_suggestions", "podcasts", "comments", "restricted_mode", "content_language", "content_country",
     "hidden_home_sections", "hidden_tracks", "start_page", "youtube_links",
@@ -29,7 +29,9 @@ pub const KEYS: &[&str] = &[
     "ratings_player_button", "ratings_list_icons", "ratings_dim_disliked", "ratings_skip_disliked", "ratings_confirm_unlike",
     "ratings_unlike_notices", "ratings_dislike_notices", "ratings_unlike_hold_ms",
     // Downloads
-    "download_liked", "keep_downloaded_playlists", "kept_cleanup", "download_folder_per_list", "download_folder_per_artist", "download_lyrics", "download_format", "download_opus_only",
+    "download_liked", "keep_downloaded_playlists", "kept_cleanup", "download_folder_per_list", "download_folder_per_artist", "download_lyrics", "download_format", "download_opus_only", "sources_downloads",
+    // Storage
+    "audio_cache", "audio_cache_gb",
     // Look
     "language", "appearance", "custom_accent", "theme", "font", "accent_controls", "anim_bg", "bg_speed", "bg_brightness",
     "anim_speed", "flat_bg", "flat_color", "glass_on", "classic_titlebar", "reactive_bg", "visualizer", "dim_bright",
@@ -39,7 +41,7 @@ pub const KEYS: &[&str] = &[
     "lyric_trim_word", "lyric_trim_line", "lyric_scale", "lyric_weight", "lyric_deco_scale", "lyric_look", "lyric_font",
     // Window, mini player, tray
     "close_to_tray", "tray_click_plays", "song_notifications", "media_controls", "auto_mini_on_focus_loss", "mini_pinned",
-    "mini_all_spaces", "mini_lyrics", "mini_lyrics_autohide", "mini_swipe_to_corner", "mini_cover_bg", "mini_pill_extended", "mini_cover_blur",
+    "mini_all_spaces", "mini_lyrics", "mini_translation", "mini_lyrics_autohide", "mini_swipe_to_corner", "mini_cover_bg", "mini_pill_extended", "mini_cover_blur",
     "mini_cover_opacity", "mini_pill_opacity", "mini_strip_transparent", "mini_strip_opacity",
     // Updates and Discord
     "auto_update", "update_channel", "discord_enabled", "discord",
@@ -50,13 +52,13 @@ pub const KEYS: &[&str] = &[
 const NUMBERS: &[&str] = &[
     "volume_step", "video_quality", "crossfade_secs", "balance", "bg_speed", "bg_brightness", "lyric_offset", "lyric_trim_word",
     "lyric_trim_line", "lyric_scale", "lyric_deco_scale", "mini_cover_blur", "mini_cover_opacity", "mini_pill_opacity", "mini_strip_opacity",
-    "ratings_unlike_hold_ms",
+    "ratings_unlike_hold_ms", "audio_cache_gb", "sing_level",
 ];
 /// The preferences saved as a word or a short line of text.
 const TEXT: &[&str] = &[
     "normalize", "crossfade_style", "crossfeed", "reverb_room", "content_language", "content_country", "start_page", "download_lyrics",
     "download_format", "language", "appearance", "custom_accent", "theme", "font", "lyric_providers", "lyric_lang", "lyric_skip_languages", "lyric_weight",
-    "lyric_look", "lyric_font", "update_channel",
+    "lyric_look", "lyric_font", "update_channel", "sing_model",
 ];
 /// No text preference comes close to this long.
 const MAX_TEXT: usize = 1000;
@@ -324,6 +326,16 @@ mod tests {
             let flag = [format!("\"{k}\", b("), format!("\"{k}\", if self."), format!("(\"{k}\", self.")];
             assert!(flag.iter().any(|f| sources.contains(f.as_str())), "{k} isn't saved as 1 or 0");
         }
+    }
+
+    #[test]
+    fn keeping_played_songs_goes_with_the_settings() {
+        assert!(KEYS.contains(&"audio_cache") && KEYS.contains(&"audio_cache_gb"));
+        assert!(fits("audio_cache", "1") && !fits("audio_cache", "yes"));
+        assert!(fits("audio_cache_gb", "5") && !fits("audio_cache_gb", "lots"));
+        let app = include_str!("mod.rs");
+        assert!(app.contains("storage.set_string(\"audio_cache\", b(self.audio_cache))"));
+        assert!(app.contains("storage.set_string(\"audio_cache_gb\", self.audio_cache_gb.to_string())"));
     }
 
     #[test]

@@ -76,7 +76,6 @@ nav-no-downloads = No downloads yet. Download a song from its ⋮ menu, or a who
 
 # Dedicated YouTube video & live stream browser.
 nav-youtube = YouTube
-yt-subtitle = Watch videos and live streams in Picture in Picture — separate from your music.
 yt-search-hint = Search YouTube or paste a video / live link
 yt-filter-all = All
 yt-filter-live = Live

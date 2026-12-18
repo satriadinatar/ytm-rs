@@ -8,6 +8,7 @@ mod autostart;
 mod fullscreen;
 mod hls;
 mod proxy;
+mod quality;
 mod renderer;
 mod rtss;
 mod airplay;
@@ -18,6 +19,7 @@ mod awake;
 mod backdrop;
 mod backend;
 mod bidi;
+mod audio_cache;
 mod cache;
 mod canvas;
 mod deeplink;
@@ -32,6 +34,8 @@ mod images;
 mod jam;
 mod innertube;
 mod jsc;
+mod heatmap;
+mod hook;
 mod lastfm;
 mod scrobble_store;
 #[cfg(test)]
@@ -47,6 +51,7 @@ mod lyrics_cache;
 #[cfg(target_os = "macos")]
 mod macos;
 mod m4a;
+mod mp3;
 mod media;
 mod model;
 mod node;
@@ -59,9 +64,12 @@ mod preset;
 mod recognize;
 mod remote;
 mod shader;
+mod sing;
+mod sources;
 mod sponsorblock;
 mod stream;
 mod theme;
+mod themes_site;
 mod transfer;
 mod translate;
 mod tray;
@@ -102,6 +110,8 @@ fn main() -> eframe::Result {
             unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024) };
         }
     }
+    // Sing's worker (a copy of the app, started by Sing): it never returns.
+    sing::worker::run_if_asked();
     // The updater's helper, run from its copy in the updates folder.
     if update::apply_main() {
         return Ok(());
@@ -148,7 +158,14 @@ fn main() -> eframe::Result {
     stream::init_dev_hooks();
     dns::init(&data_dir());
     proxy::init(&data_dir());
+    // The user's own audio sources, read from the credential store: off this thread, so
+    // the window doesn't wait for it. A song started before they're read plays from YouTube.
+    std::thread::spawn(|| drop(sources::load(&data_dir())));
+    // What a run that ended badly left of a download from one of them.
+    std::thread::spawn(|| backend::sweep_own_parts(&data_dir()));
     rtss::init(&data_dir());
+    // Installed themes, before the saved one is looked up by its id.
+    preset::load_installed(&preset::themes_dir(&data_dir()));
 
     // Dev hook: YTM_BACKGROUND opens the window off-screen, unfocused and off the
     // taskbar, so automated test runs don't pop up over whatever the user is doing.
@@ -167,7 +184,7 @@ fn main() -> eframe::Result {
         .with_fullsize_content_view(ui::titlebar_inset())
         .with_titlebar_shown(!ui::titlebar_inset())
         .with_title_shown(!ui::titlebar_inset())
-        .with_icon(appicon::get(appicon::load(&data_dir())).icon_data().expect("bundled icons are valid PNGs"));
+        .with_icon(appicon::get(appicon::load(&data_dir())).icon_data().expect("bundled icons decode"));
     if background {
         viewport = viewport.with_position([-4000.0, 0.0]).with_inner_size([1920.0, 1057.0]).with_active(false).with_taskbar(false);
     }

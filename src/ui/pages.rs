@@ -150,6 +150,7 @@ impl Rows {
             number,
             show_album,
             plays_col: t.plays.is_some(),
+            dur_w: widgets::list_dur_w([t]),
             current: self.current.is(&t.id),
             playing: self.playing,
             accent: self.accent,
@@ -211,7 +212,7 @@ fn offline(app: &mut App, ui: &mut Ui) {
         let (rect, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
         super::vector::lucide(ui, super::vector::WIFI_OFF, rect.center(), 56.0, theme::text_dim());
         ui.add_space(18.0);
-        let heading = if crate::proxy::in_use() { crate::tr!("nav-offline-proxy") } else { crate::tr!("nav-offline") };
+        let heading = if crate::proxy::in_use() || crate::proxy::dns_active() { crate::tr!("nav-offline-proxy") } else { crate::tr!("nav-offline") };
         ui.label(RichText::new(heading).font(theme::bold(20.0)).color(theme::text()));
         ui.add_space(8.0);
         ui.add(egui::Label::new(RichText::new(super::offline_text(false)).color(theme::text_dim())).wrap());
@@ -238,7 +239,7 @@ fn offline(app: &mut App, ui: &mut Ui) {
 
 /// A page's main Play button. Shows Pause while this page's album / playlist / artist
 /// is playing, and toggles instead of restarting when it's already loaded.
-fn play_pill(ui: &mut Ui, acts: &mut Vec<Action>, target: &Target, tracks: &[Track], find: &ListFind, page: &Page) {
+fn play_pill(ui: &mut Ui, acts: &mut Vec<Action>, target: &Target, start: impl FnOnce() -> Option<Action>) {
     let active = widgets::active_state(ui, target);
     let (label, glyph) = if active == Some(true) { (crate::tr!("ui-pause"), icon::PAUSE) } else { (crate::tr!("ui-play"), icon::PLAY) };
     // Under the button, placed once the button has said where it is.
@@ -252,8 +253,8 @@ fn play_pill(ui: &mut Ui, acts: &mut Vec<Action>, target: &Target, tracks: &[Tra
     if resp.clicked() {
         if active.is_some() {
             acts.push(Action::TogglePlay);
-        } else if !tracks.is_empty() {
-            acts.push(play_all(find, page, tracks));
+        } else if let Some(action) = start() {
+            acts.push(action);
         }
     }
 }
@@ -320,6 +321,7 @@ fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
     let cols = ((avail + 16.0) / (360.0 + 16.0)).round().max(1.0);
     let col_w = ((avail + 16.0) / cols - 16.0).max(1.0);
     let mut picked = None;
+    let dur_w = widgets::list_dur_w(tracks.iter().copied());
     let (_, reached_end) = h_scroll(ui, id, nudge, tracks.len().div_ceil(rows.max(1)), col_w, 16.0, |ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
         for (c, col) in tracks.chunks(rows.max(1)).enumerate() {
@@ -327,7 +329,7 @@ fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
                 ui.set_width(col_w);
                 ui.vertical(|ui| {
                     for (i, t) in col.iter().enumerate() {
-                        let o = rows_ctx.opts(liked, t, None, false);
+                        let o = RowOpts { dur_w, ..rows_ctx.opts(liked, t, None, false) };
                         let resp = arrive::item(ui, g, 1 + c + i, 10.0, |ui| track_row(ui, t, &o, acts));
                         if widgets::row_activated(ui, &resp, rows_ctx.transfer_pick) {
                             picked = Some(c * rows + i);
@@ -385,6 +387,7 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], sho
     let shown = find.rows(page, tracks);
     let selecting = sel.on(page);
     let plays_col = tracks.iter().any(|t| t.plays.is_some());
+    let dur_w = widgets::list_dur_w(tracks);
     // Only the whole list in its own order has an order to change. Hidden explicit songs
     // aside: rows are dragged among the ones on show, then counted back in the whole list.
     let reordered = find.reordered(page);
@@ -406,6 +409,7 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], sho
                 selected: selecting.then(|| sel.rows.contains(&i)),
                 remove: own.then_some(widgets::PlaylistRemove::PageRow(i)),
                 plays_col,
+                dur_w,
                 album_artists,
                 artist_col,
                 ..rows.opts(liked, t, number(i, t), show_album)
@@ -1155,12 +1159,13 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
             });
             ui.add_space(8.0);
             let plays_col = tracks.iter().take(4).any(|t| t.plays.is_some());
+            let dur_w = widgets::list_dur_w(tracks.iter().copied().take(4));
             let g = arrive::group(ui, "search-songs");
             for (i, t) in tracks.iter().copied().take(4).enumerate() {
                 // Its own scope, so a picked-up row dims alone.
                 ui.push_id(i, |ui| {
                     row_drag::grip(ui, drag, ids("songs"), i, t);
-                    let o = RowOpts { pick, plays_col, ..rows.opts(liked, t, None, false) };
+                    let o = RowOpts { pick, plays_col, dur_w, ..rows.opts(liked, t, None, false) };
                     let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
                     if widgets::row_activated(ui, &resp, pick) {
                         acts.push(play(t));
@@ -1197,10 +1202,11 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         }
         ui.add_space(10.0);
         let plays_col = videos.iter().take(VIDEOS_SHOWN).any(|t| t.plays.is_some());
+        let dur_w = widgets::list_dur_w(videos.iter().copied().take(VIDEOS_SHOWN));
         for (i, t) in videos.iter().copied().take(VIDEOS_SHOWN).enumerate() {
             ui.push_id(("videos", i), |ui| {
                 row_drag::grip(ui, drag, ids("videos"), i, t);
-                let o = RowOpts { pick, plays_col, ..rows.opts(liked, t, None, false) };
+                let o = RowOpts { pick, plays_col, dur_w, ..rows.opts(liked, t, None, false) };
                 let resp = track_row(ui, t, &o, acts);
                 if widgets::row_activated(ui, &resp, pick) {
                     acts.push(play(t));
@@ -1216,11 +1222,12 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         }
         ui.add_space(10.0);
         let plays_col = tracks.iter().skip(4).any(|t| t.plays.is_some());
+        let dur_w = widgets::list_dur_w(tracks.iter().copied().skip(4));
         let g = arrive::group(ui, "search-more");
         for (i, t) in tracks.iter().copied().skip(4).enumerate() {
             ui.push_id(("more", i), |ui| {
                 row_drag::grip(ui, drag, ids("more"), i, t);
-                let o = RowOpts { pick, plays_col, ..rows.opts(liked, t, None, true) };
+                let o = RowOpts { pick, plays_col, dur_w, ..rows.opts(liked, t, None, true) };
                 let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
                 if widgets::row_activated(ui, &resp, pick) {
                     acts.push(play(t));
@@ -1238,10 +1245,11 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         ui.add_space(26.0);
         ui.label(RichText::new(crate::tr!("nav-episodes")).font(theme::bold(24.0)));
         ui.add_space(10.0);
+        let dur_w = widgets::list_dur_w(episodes.iter().copied().take(6));
         for (i, t) in episodes.iter().copied().take(6).enumerate() {
             ui.push_id(("episodes", i), |ui| {
                 row_drag::grip(ui, drag, ids("episodes"), i, t);
-                let o = RowOpts { pick, ..rows.opts(liked, t, None, false) };
+                let o = RowOpts { pick, dur_w, ..rows.opts(liked, t, None, false) };
                 let resp = track_row(ui, t, &o, acts);
                 if widgets::row_activated(ui, &resp, pick) {
                     // An episode plays alone: a radio from it would queue songs after it.
@@ -1377,11 +1385,12 @@ fn search_all(app: &mut App, ui: &mut Ui, q: &str, section: SearchSection, pick:
     ui.add_space(10.0);
     let list = egui::Id::unique(("search-all", section));
     let plays_col = found.iter().any(|t| t.plays.is_some());
+    let dur_w = widgets::list_dur_w(found.iter().copied());
     let g = arrive::group(ui, ("search-all", section));
     for (i, t) in found.iter().copied().enumerate() {
         ui.push_id(i, |ui| {
             row_drag::grip(ui, drag, list, i, t);
-            let o = RowOpts { pick, plays_col, ..rows.opts(liked, t, None, section == SearchSection::Songs) };
+            let o = RowOpts { pick, plays_col, dur_w, ..rows.opts(liked, t, None, section == SearchSection::Songs) };
             let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
             if widgets::row_activated(ui, &resp, pick) {
                 acts.push(search_play(t, pick, &current));
@@ -1486,6 +1495,13 @@ fn top_result(ui: &mut Ui, c: &Card, liked: bool, pick: bool, acts: &mut Vec<Act
         let pc = rect.right_bottom() + vec2(-44.0, -44.0 + 6.0 * (1.0 - h));
         let pr = Rect::from_center_size(pc, Vec2::splat(52.0));
         let active = widgets::active_state(ui, &c.target);
+        // A song's: Alt held over it plays a bit of its hook (hook_preview), bars on its cover.
+        if let Target::Song(t) = &c.target
+            && super::hook_preview::row(ui, t, widgets::pointer_on(&resp) && active.is_none())
+        {
+            ui.painter().rect_filled(img, theme::card_radius(), theme::shade(0.45));
+            widgets::equalizer(ui, img.shrink(32.0), ui.input(|i| i.time), true, Color32::WHITE);
+        }
         let playing = active == Some(true);
         let label = if playing { tr!("player-pause-item", title = c.title.as_str()) } else { tr!("player-play-item", title = c.title.as_str()) };
         let p = named(ui.interact(pr, resp.id.with("play"), Sense::click()), &label).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1551,7 +1567,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let downloaded = all_downloaded(app, id);
     let run = app.download_runs.iter().find(|r| r.key == id).map(|r| (r.done, r.total, r.cancelled));
     // A playlist can be kept downloaded, signed in; an album doesn't change, so its Download is enough.
-    let kept = app.lists.get(id).filter(|o| app.logged_in && !o.c.is_album).map(|_| app.wants_downloaded(id));
+    let kept = app.lists.get(id).filter(|o| app.logged_in && !o.c.is_album && !crate::ytm::library_artist(id)).map(|_| app.wants_downloaded(id));
     let Some(o) = app.lists.get(id) else { return };
     // Sorted once all of it is here: until then it plays as it arrives.
     app.find.hold(&app.page, !o.complete);
@@ -1669,7 +1685,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 ui.allocate_ui_with_layout(vec2(width, 38.0), egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
                     ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
                     let target = if is_album { Target::Album(id.to_owned()) } else { Target::Playlist(id.to_owned()) };
-                    play_pill(ui, acts, &target, tracks, find, page);
+                    play_pill(ui, acts, &target, || (!tracks.is_empty()).then(|| play_all(find, page, tracks)));
                     // Played partway and left for something else: on from the song it got
                     // to. Not from its first, which is Play's.
                     if !is_album
@@ -1689,9 +1705,9 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                     if !tracks.is_empty() {
                         select_pill(ui, selection, page);
                     }
-                    // Liked Music and Episodes for later are the account's own lists: they can't be
-                    // saved, removed, edited or deleted.
-                    let auto = matches!(id, "LM" | "SE");
+                    // Liked Music, Episodes for later and an artist's songs in the library are the
+                    // account's own lists: they can't be saved, removed, edited or deleted.
+                    let auto = matches!(id, "LM" | "SE") || crate::ytm::library_artist(id);
                     if app.logged_in && !auto {
                         let saved = app.library.as_ref().is_some_and(|l| {
                             let cards = if is_album { &l.albums } else { &l.playlists };
@@ -1877,8 +1893,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let subscribing = app.subscriptions.busy();
     let acts = &mut app.actions;
     let drag = &mut app.row_drag;
-    let top: Vec<Track> = a.top.iter().filter(|t| rows.shows(t)).cloned().collect();
-    let top = &top;
+    let top: Vec<&Track> = a.top.iter().filter(|t| rows.shows(t)).collect();
     // Videos stand in for Top songs on a channel with none shown (a user channel, a cover
     // artist), whose page would be empty without them; an artist's page has its songs.
     let videos: Vec<&Card> = if top.is_empty() {
@@ -1886,14 +1901,12 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     } else {
         Vec::new()
     };
-    let header_tracks: Vec<Track> = if !top.is_empty() {
-        top.clone()
-    } else {
-        videos.iter().filter_map(|c| match &c.target {
-            Target::Song(t) => Some(t.clone()),
-            _ => None,
-        }).collect()
-    };
+    // Only a click needs an owned queue. Radio just needs the first playable song.
+    let songs = || top.iter().copied().chain(videos.iter().filter_map(|c| match &c.target {
+        Target::Song(t) => Some(t),
+        _ => None,
+    }));
+    let queue = || songs().cloned().collect::<Vec<_>>();
     // An artist of your uploads: all your songs by them, as on the website.
     let uploaded = crate::ytm::uploaded(id);
     // Hero banner fading into the page.
@@ -1940,11 +1953,14 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     ui.add_space(18.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        play_pill(ui, acts, &Target::Artist(id.to_owned()), &header_tracks, &app.find, &app.page);
-        if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() && !header_tracks.is_empty() {
-            acts.push(Action::Shuffle(header_tracks.clone()));
+        let first = songs().next();
+        play_pill(ui, acts, &Target::Artist(id.to_owned()), || {
+            first.map(|_| Action::Play(queue(), 0))
+        });
+        if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() && first.is_some() {
+            acts.push(Action::Shuffle(queue()));
         }
-        if let Some(first) = header_tracks.first()
+        if let Some(first) = first
             && pill(ui, crate::tr!("ui-radio"), Some(icon::RADIO), false).clicked() {
                 acts.push(radio(first, &a.mix));
             }
@@ -1969,6 +1985,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         });
         ui.add_space(12.0);
         let plays_col = top.iter().take(5).any(|t| t.plays.is_some());
+        let dur_w = widgets::list_dur_w(top.iter().copied().take(if uploaded { top.len() } else { 8 }));
         // They can be dragged onto a playlist in the sidebar.
         let list = egui::Id::unique(("artist-top", id));
         // Two columns on a wide page, in the themes that have them.
@@ -1979,10 +1996,10 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 for (i, t) in top.iter().enumerate().take(shown) {
                     c[i % 2].push_id(i, |ui| {
                         row_drag::grip(ui, drag, list, i, t);
-                        let o = RowOpts { plays_col: false, ..rows.opts(&app.liked, t, None, true) };
+                        let o = RowOpts { plays_col: false, dur_w, ..rows.opts(&app.liked, t, None, true) };
                         let resp = track_row(ui, t, &o, acts);
                         if widgets::row_activated(ui, &resp, rows.transfer_pick) {
-                            acts.push(rows.play(Action::Play(top.clone(), i)));
+                            acts.push(rows.play(Action::Play(queue(), i)));
                         }
                     });
                 }
@@ -1992,10 +2009,10 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             // Its own scope, so a picked-up row dims alone.
             ui.push_id(i, |ui| {
                 row_drag::grip(ui, drag, list, i, t);
-                let o = RowOpts { plays_col, ..rows.opts(&app.liked, t, None, true) };
+                let o = RowOpts { plays_col, dur_w, ..rows.opts(&app.liked, t, None, true) };
                 let resp = track_row(ui, t, &o, acts);
                 if widgets::row_activated(ui, &resp, rows.transfer_pick) {
-                    acts.push(rows.play(Action::Play(top.clone(), i)));
+                    acts.push(rows.play(Action::Play(queue(), i)));
                 }
             });
         }
@@ -2040,16 +2057,23 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let library: Vec<&Card> = a.library.iter().filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t))).collect();
     if !library.is_empty() {
         cards_shelf(ui, &app.liked, acts, &format!("a-lib-{id}"), crate::tr!("nav-from-library"), None, None, &library, false, None);
-        // The shelf's songs as one queue: the cards only play one each.
+        // All of them as one queue: the cards only play one each, and the shelf only has
+        // some of them. Without the list they're on, the shelf's.
         let songs: Vec<Track> = library.iter().filter_map(|c| if let Target::Song(t) = &c.target { Some(t.clone()) } else { None }).collect();
         if !songs.is_empty() {
             ui.push_id(("a-lib-play", id), |ui| ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
+                let list = a.library_list.clone().map(Target::Playlist);
                 if pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), false).clicked() {
-                    acts.push(Action::Play(songs.clone(), 0));
+                    acts.push(list.clone().map_or_else(|| Action::Play(songs.clone(), 0), |l| Action::PlayCollection(l, false)));
                 }
                 if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
-                    acts.push(Action::Shuffle(songs));
+                    acts.push(list.clone().map_or_else(|| Action::Shuffle(songs), |l| Action::PlayCollection(l, true)));
+                }
+                if let Some(list) = list
+                    && pill(ui, crate::tr!("nav-show-all"), None, false).clicked()
+                {
+                    acts.push(Action::Open(list));
                 }
             }));
         }
@@ -2464,9 +2488,12 @@ thread_local! {
     static FILTER: RefCell<SettingsFilter> = RefCell::default();
 }
 
-/// Every word is in `text` or the name of its section, as it's spelt there or in either
-/// spelling. As spelt, so a word half typed ("colou") still finds "colours". `words` are
-/// lowercase.
+fn settings_words(query: &str) -> Vec<String> {
+    super::find::fold(query).split_whitespace().map(str::to_owned).collect()
+}
+
+/// Every word is in the text or section name, ignoring case and accents. Also try
+/// the original spelling so a word half typed ("colou") still finds "colours".
 fn words_match(words: &[String], section: &str, text: &str) -> bool {
     words_in(words, section, text, false)
 }
@@ -2479,7 +2506,7 @@ fn theme_match(words: &[String], section: &str, text: &str) -> bool {
 }
 
 fn words_in(words: &[String], section: &str, text: &str, whole: bool) -> bool {
-    let (section, text) = (section.to_lowercase(), text.to_lowercase());
+    let (section, text) = (super::find::fold(section), super::find::fold(text));
     let (section_one, text_one) = (one_spelling(&section), one_spelling(&text));
     words.iter().enumerate().all(|(i, w)| {
         let (one, last) = (one_spelling(w), i + 1 == words.len());
@@ -2551,7 +2578,7 @@ pub(super) fn settings_sheet(app: &mut App, ctx: &egui::Context, region: Rect) {
         app.settings_page = false;
         return;
     }
-    let words: Vec<String> = app.settings_query.to_lowercase().split_whitespace().map(str::to_owned).collect();
+    let words = settings_words(&app.settings_query);
     FILTER.set(SettingsFilter { words, ..Default::default() });
     let narrow = region.width() < SETTINGS_NARROW;
     // Clear of the window's own buttons, which stay over it.
@@ -2792,6 +2819,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         SettingsTab::Playback => {
             settings_playback(app, ui);
             settings_tempo(app, ui);
+            settings_sources(app, ui);
         }
         SettingsTab::Sound => settings_sound(app, ui),
         SettingsTab::Equalizer => settings_equalizer(app, ui),
@@ -3132,6 +3160,185 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
     });
 }
 
+/// A change to the list of the user's own audio sources, made on one of its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceChange {
+    Switch(usize, bool),
+    Swap(usize, usize),
+    Remove(usize),
+}
+
+impl SourceChange {
+    fn apply(self, list: &mut Vec<crate::sources::UserSource>) {
+        match self {
+            Self::Switch(i, on) => list[i].enabled = on,
+            Self::Swap(a, b) => list.swap(a, b),
+            Self::Remove(i) => drop(list.remove(i)),
+        }
+    }
+}
+
+/// Why an address can't be a source, in the app's language.
+fn source_error(e: crate::sources::AddError) -> &'static str {
+    use crate::sources::AddError::*;
+    match e {
+        BadAddress => tr!("settings-source-bad-address"),
+        Insecure => tr!("settings-source-insecure"),
+        Unreachable => tr!("settings-source-unreachable"),
+        NotAddOn => tr!("settings-source-not-a-source"),
+        NoSearch => tr!("settings-source-no-search"),
+        Declined => tr!("settings-source-declined"),
+    }
+}
+
+/// The user's sources, a row each in the order they're asked: its name and the host
+/// it's on (never the rest of its address, which can hold a token), with its switch and
+/// the buttons that move and remove it.
+fn source_rows(ui: &mut Ui, list: &[crate::sources::UserSource]) -> Option<SourceChange> {
+    let mut change = None;
+    for (i, s) in list.iter().enumerate() {
+        setting_row_wide(ui, &s.name, Some(&s.host()), 260.0, |ui| {
+            let mut on = s.enabled;
+            if toggle(ui, &mut on, &s.name).changed() {
+                change = Some(SourceChange::Switch(i, on));
+            }
+            if pill(ui, tr!("ui-remove"), None, false).clicked() {
+                change = Some(SourceChange::Remove(i));
+            }
+            if ui.add_enabled(i + 1 < list.len(), egui::Button::new("↓").min_size(vec2(28.0, 24.0))).on_hover_text(tr!("settings-lower")).clicked() {
+                change = Some(SourceChange::Swap(i, i + 1));
+            }
+            if ui.add_enabled(i > 0, egui::Button::new("↑").min_size(vec2(28.0, 24.0))).on_hover_text(tr!("settings-higher")).clicked() {
+                change = Some(SourceChange::Swap(i, i - 1));
+            }
+        });
+        divider(ui);
+    }
+    change
+}
+
+/// Save the user's sources as changed, and say so if they couldn't be. The playing song
+/// goes on as it is; the next one, fetched ahead by the old list, is fetched again.
+fn save_sources(app: &mut App, list: &[crate::sources::UserSource]) -> bool {
+    match crate::sources::save(app.backend.data_dir(), list) {
+        Ok(()) => {
+            app.clear_staged();
+            app.backend.sources_changed();
+            app.prefetch_next();
+            true
+        }
+        Err(e) => {
+            app.source_note = Some((false, tr!("settings-source-save-failed", error = format!("{e:#}"))));
+            false
+        }
+    }
+}
+
+/// Whether an address that checked out is asked about before it's kept: every one is,
+/// the first and each after it, unless it's in the list already (which is said instead).
+fn asks_before_adding(list: &[crate::sources::UserSource], source: &crate::sources::UserSource) -> bool {
+    !list.iter().any(|s| s.url == source.url)
+}
+
+/// Add a source whose address checked out (`sources::check`) to the end of the list,
+/// unless it's there already.
+pub(super) fn add_source(app: &mut App, source: crate::sources::UserSource) {
+    let mut list = crate::sources::current().to_vec();
+    if list.iter().any(|s| s.url == source.url) {
+        app.source_note = Some((false, tr!("settings-source-already-added").to_owned()));
+        return;
+    }
+    let added = tr!("settings-source-added", name = source.name.as_str(), host = source.host());
+    list.push(source);
+    if save_sources(app, &list) {
+        app.source_url.clear();
+        app.source_note = Some((true, added));
+    }
+}
+
+/// Settings › Playback › Sources: audio sources of the user's own, asked for a song
+/// before YouTube Music is. The app comes with none.
+fn settings_sources(app: &mut App, ui: &mut Ui) {
+    // An address whose check came back: each source is asked about before it's kept.
+    // Not while another dialog is open, which the question would take the place of; it
+    // waits for that one to close.
+    let checked = if app.dialog.is_some() { None } else { app.source_check.lock().unwrap().take_if(|c| c.is_some()).flatten() };
+    match checked {
+        Some(Ok(source)) if asks_before_adding(&crate::sources::current(), &source) => app.dialog = Some(super::Dialog::ConfirmSource(source)),
+        // In the list already, which it says.
+        Some(Ok(source)) => add_source(app, source),
+        Some(Err(e)) => app.source_note = Some((false, source_error(e).to_owned())),
+        None => {}
+    }
+    let list = crate::sources::current();
+    let (mut change, mut add) = (None, false);
+    settings_section(ui, tr!("settings-sources"), None, None, |ui| {
+        let note = if list.is_empty() { tr!("settings-sources-empty") } else { tr!("settings-sources-note") };
+        if filter_show(ui, note) {
+            ui.add_space(12.0);
+            widgets::note(ui, note, theme::regular(12.5), theme::text_dim());
+            ui.add_space(12.0);
+            divider(ui);
+        }
+        change = source_rows(ui, &list);
+        if !list.is_empty() {
+            setting_row(ui, tr!("settings-sources-downloads"), Some(tr!("settings-sources-downloads-desc")), |ui| {
+                let mut on = crate::sources::downloads();
+                if toggle(ui, &mut on, tr!("settings-sources-downloads")).changed() {
+                    crate::sources::set_downloads(on);
+                }
+            });
+            divider(ui);
+        }
+        // Shown with the rest in a search for it.
+        if !filter_hit(&format!("{} {note}", tr!("settings-source-address"))) {
+            return;
+        }
+        ui.add_space(12.0);
+        let checking = matches!(*app.source_check.lock().unwrap(), Some(None));
+        // Not before the saved list is read: there'd be nothing to add it to.
+        let ready = !checking && crate::sources::loaded() && !app.source_url.trim().is_empty();
+        let field = super::text_field(ui, tr!("settings-source-address"), &mut app.source_url, false, "https://");
+        add = ready && field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if checking {
+                widgets::loader(ui);
+                ui.add_space(8.0);
+                widgets::note(ui, tr!("settings-checking"), theme::regular(12.5), theme::text_dim());
+            } else {
+                add |= pill(ui, tr!("settings-source-add"), None, ready).clicked() && ready;
+                ui.add_space(8.0);
+                let note = if cfg!(windows) { tr!("settings-source-kept-note") } else { tr!("settings-source-kept-note-system") };
+                widgets::note(ui, note, theme::regular(12.5), theme::text_dim());
+            }
+        });
+        if let Some((ok, text)) = &app.source_note {
+            ui.add_space(8.0);
+            ui.label(RichText::new(text).font(theme::regular(12.5)).color(if *ok { theme::text_dim() } else { theme::RED }));
+        }
+        ui.add_space(12.0);
+    });
+    if let Some(change) = change {
+        let mut changed = list.to_vec();
+        change.apply(&mut changed);
+        if save_sources(app, &changed) {
+            app.source_note = None;
+        }
+    }
+    if add {
+        // Asked off this thread: the page stays as it is until the answer comes.
+        let (slot, b, pasted) = (app.source_check.clone(), app.backend.clone(), app.source_url.trim().to_owned());
+        app.source_note = None;
+        *slot.lock().unwrap() = Some(None);
+        app.backend.spawn(async move {
+            let checked = crate::sources::check(&pasted).await;
+            *slot.lock().unwrap() = Some(Some(checked));
+            b.wake();
+        });
+    }
+}
+
 /// Settings › Content & ratings: what's shown, and what a like or dislike does.
 fn settings_content(app: &mut App, ui: &mut Ui) {
     settings_section(ui, tr!("settings-content"), None, None, |ui| {
@@ -3414,9 +3621,12 @@ fn settings_downloads(app: &mut App, ui: &mut Ui) {
         let label = |f: FileFormat| match f {
             FileFormat::Aac => tr!("settings-file-format-aac"),
             FileFormat::Opus => tr!("settings-file-format-opus"),
+            FileFormat::Mp3 => tr!("settings-file-format-mp3"),
         };
         let now = crate::downloads::format();
-        setting_row(ui, tr!("settings-file-format"), Some(tr!("settings-file-format-desc")), |ui| {
+        // MP3 isn't YouTube's own: what that costs is said once it's picked.
+        let desc = if now == FileFormat::Mp3 { tr!("settings-file-format-mp3-desc") } else { tr!("settings-file-format-desc") };
+        setting_row(ui, tr!("settings-file-format"), Some(desc), |ui| {
             let btn = dropdown_button(ui, label(now), 160.0, tr!("settings-file-format"));
             widgets::menu_popup(&btn).show(|ui| {
                 widgets::menu_body(ui, 160.0);
@@ -3467,6 +3677,36 @@ fn settings_storage(app: &mut App, ui: &mut Ui) {
                 app.dialog = Some(super::Dialog::ConfirmClearCache);
             }
         });
+        divider(ui);
+        let label = tr!("settings-audio-cache");
+        setting_row(ui, label, Some(tr!("settings-audio-cache-desc")), |ui| {
+            if toggle(ui, &mut app.audio_cache, label).changed() {
+                app.apply_audio_cache();
+            }
+        });
+        divider(ui);
+        let gb = |g: u32| tr!("settings-size-gb", size = g.to_string());
+        let used = match app.storage.audio_size() {
+            _ if clearing => tr!("settings-clearing").to_owned(),
+            Some(n) => tr!("settings-audio-cache-used", used = crate::cache::size_text(n), limit = gb(app.audio_cache_gb)),
+            None => tr!("settings-measuring").to_owned(),
+        };
+        ui.add_enabled_ui(app.audio_cache, |ui| {
+            setting_row(ui, tr!("settings-audio-cache-limit"), Some(&used), |ui| {
+                let btn = dropdown_button(ui, &gb(app.audio_cache_gb), 120.0, tr!("settings-audio-cache-limit"));
+                widgets::menu_popup(&btn).show(|ui| {
+                    widgets::menu_body(ui, 120.0);
+                    for g in crate::audio_cache::CAPS_GB {
+                        if option_row(ui, &gb(g), g == app.audio_cache_gb).clicked() {
+                            app.audio_cache_gb = g;
+                            app.apply_audio_cache();
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        });
+        super::sing::storage_row(app, ui);
     });
 }
 
@@ -3781,6 +4021,8 @@ fn settings_themes(app: &mut App, ui: &mut Ui) {
         });
     });
 
+    // The installed ones first: they're the ones that were asked for.
+    installed_themes(app, ui);
     let current = crate::preset::get(&app.theme_id).name.clone();
     // Not a card of rows, so it's narrowed here: to the themes that match.
     let shown: Vec<&crate::preset::Preset> = FILTER.with_borrow_mut(|f| {
@@ -3796,6 +4038,7 @@ fn settings_themes(app: &mut App, ui: &mut Ui) {
         }
         themes(app, ui, &shown);
     }
+    community_themes(app, ui);
     if was_theme != app.theme_id {
         // The blur is baked into the art when it arrives: the same song needs it again.
         app.art_key = None;
@@ -3936,20 +4179,36 @@ fn settings_language(app: &mut App, ui: &mut Ui) {
     });
 }
 
+struct LyricsLanguage {
+    code: &'static str,
+    name: String,
+    folded: String,
+}
+
+impl LyricsLanguage {
+    fn new(code: &'static str, name: String) -> Self {
+        Self { code, folded: super::find::fold(&name), name }
+    }
+
+    fn matches(&self, filter: &str) -> bool {
+        self.code.starts_with(filter) || self.folded.contains(filter)
+    }
+}
+
 /// Keep the menu open for several picks. The interface language changes only on restart.
 fn translation_exceptions(ui: &mut Ui, label: &str, prefs: &mut super::lyric_prefs::Prefs) {
-    static LANGUAGES: std::sync::OnceLock<Vec<(&str, String)>> = std::sync::OnceLock::new();
+    static LANGUAGES: std::sync::OnceLock<Vec<LyricsLanguage>> = std::sync::OnceLock::new();
     let languages = LANGUAGES.get_or_init(|| {
         let mut names: Vec<_> = super::lyric_prefs::source_languages().map(|(code, key)| {
             // The song info picker distinguishes regions, but these choices cover all of them.
             let name = crate::i18n::content_language_name(key);
-            (code, name.split(['(', '（']).next().unwrap_or(&name).trim().to_owned())
+            LyricsLanguage::new(code, name.split(['(', '（']).next().unwrap_or(&name).trim().to_owned())
         }).collect();
-        names.sort_by_cached_key(|(_, name)| name.to_lowercase());
+        names.sort_by_cached_key(|lang| lang.name.to_lowercase());
         names
     });
     let selected = &mut prefs.skip_translation;
-    let names = languages.iter().filter(|(code, _)| selected.contains(code)).map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ");
+    let names = languages.iter().filter(|lang| selected.contains(lang.code)).map(|lang| lang.name.as_str()).collect::<Vec<_>>().join(", ");
     let button = dropdown_button(ui, if names.is_empty() { crate::tr!("ui-none") } else { &names }, 210.0, label);
     widgets::menu_popup(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         widgets::menu_body(ui, 260.0);
@@ -3966,19 +4225,19 @@ fn translation_exceptions(ui: &mut Ui, label: &str, prefs: &mut super::lyric_pre
         if button.clicked() {
             search.request_focus();
         }
-        let filter = query.trim().to_lowercase();
+        let filter = super::find::fold(query.trim());
         dropdown_list(ui, 280.0, |ui| {
             // Otherwise a short result list can flip the popup below the button as you type.
             ui.set_min_height(280.0);
             let mut found = false;
-            for (code, name) in languages {
-                if !filter.is_empty() && !name.to_lowercase().contains(&filter) && !code.starts_with(&filter) {
+            for lang in languages {
+                if !lang.matches(&filter) {
                     continue;
                 }
                 found = true;
-                if option_row(ui, name, selected.contains(code)).clicked() {
-                    if !selected.remove(code) {
-                        selected.insert(code);
+                if option_row(ui, &lang.name, selected.contains(lang.code)).clicked() {
+                    if !selected.remove(lang.code) {
+                        selected.insert(lang.code);
                     }
                     query.clear();
                     search.request_focus();
@@ -4304,6 +4563,10 @@ fn settings_mini(app: &mut App, ui: &mut Ui) {
             divider(ui);
             setting_row(ui, tr!("settings-mini-autohide"), Some(tr!("settings-mini-autohide-desc")), |ui| {
                 toggle(ui, &mut app.mini.lyrics_autohide, tr!("settings-mini-autohide"));
+            });
+            divider(ui);
+            setting_row(ui, tr!("settings-mini-translation"), Some(tr!("settings-mini-translation-desc")), |ui| {
+                toggle(ui, &mut app.mini.translation, tr!("settings-mini-translation"));
             });
             divider(ui);
             setting_row(ui, tr!("settings-mini-pill-extended"), Some(tr!("settings-mini-pill-extended-desc")), |ui| {
@@ -4636,10 +4899,12 @@ fn settings_shortcuts(ui: &mut Ui) {
             (tr!("settings-next-previous-song"), &[tr!("settings-shift"), "N / P"]),
             (tr!("settings-volume-up-down"), &[tr!("settings-ctrl"), "↑ / ↓"]),
             (tr!("settings-shortcut-seek"), &["← / →"]),
+            (tr!("settings-shortcut-jump"), &["0 – 9"]),
             (tr!("settings-shortcut-like"), &["+"]),
             (tr!("settings-shortcut-command-palette"), &[tr!("settings-ctrl"), "K"]),
             (tr!("settings-search"), &[tr!("settings-ctrl"), "F"]),
             (tr!("settings-shortcut-find-in-list"), &[tr!("settings-ctrl"), tr!("settings-shift"), "F"]),
+            (tr!("settings-shortcut-now-playing"), &["N"]),
             (tr!("settings-lyrics-and-now-playing"), &["L"]),
             (tr!("settings-shortcut-queue"), &["Q"]),
             (tr!("settings-shortcut-full-screen"), &["F / F11"]),
@@ -4855,7 +5120,8 @@ fn network(app: &mut App, ui: &mut Ui) {
     divider(ui);
     let same_dns = |a: &crate::dns::Setting, b: &crate::dns::Setting| std::mem::discriminant(a) == std::mem::discriminant(b);
     let mut pick_dns = None;
-    setting_row(ui, tr!("settings-dns"), Some(tr!("settings-dns-desc")), |ui| {
+    let dns_desc = if cfg!(target_os = "macos") { tr!("settings-dns-desc-macos") } else { tr!("settings-dns-desc") };
+    setting_row(ui, tr!("settings-dns"), Some(dns_desc), |ui| {
         let btn = dropdown_button(ui, app.dns_mode.label(), 220.0, tr!("settings-dns"));
         widgets::menu_popup(&btn).show(|ui| {
             widgets::menu_body(ui, 220.0);
@@ -5005,8 +5271,19 @@ fn icon_preview(ui: &mut Ui, v: &crate::appicon::Variant) {
 /// Paint `v` into `rect`, from the ICO entry that fits its size in physical pixels.
 fn icon_at(ui: &Ui, v: &crate::appicon::Variant, rect: Rect) {
     let px = (rect.width() * ui.ctx().pixels_per_point()).ceil() as u32;
-    let png = v.png(px);
-    egui::Image::from_bytes(format!("bytes://app-icon/{}-{}.png", v.id, png.len()), png).paint_at(ui, rect);
+    // A texture per entry, not per size asked for: zooming mostly lands on the same entry.
+    let w = v.entry_width(px);
+    let key = egui::Id::unique(("app-icon", v.id, w));
+    let tex = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(key)).or_else(|| {
+        let img = v.pixels(px)?;
+        let image = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img);
+        let tex = ui.ctx().load_texture(format!("app-icon-{}-{w}", v.id), image, egui::TextureOptions::LINEAR);
+        ui.ctx().data_mut(|d| d.insert_temp(key, tex.clone()));
+        Some(tex)
+    });
+    if let Some(tex) = tex {
+        ui.painter().image(tex.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    }
 }
 
 /// A font setting: its default, a bundled face, or one installed on this PC.
@@ -5939,31 +6216,172 @@ pub(super) fn keycap(ui: &Ui, right: egui::Pos2, key: &str) -> f32 {
 
 /// Theme preset gallery: one card per preset with its cover, name and creators.
 fn themes(app: &mut App, ui: &mut Ui, shown: &[&crate::preset::Preset]) {
-    let avail = ui.available_width();
-    let gap = 16.0;
-    let cols = ((avail + gap) / (200.0 + gap)).floor().max(1.0);
-    let w = ((avail + gap) / cols - gap).floor();
     let mut picked = None;
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing = vec2(gap, gap + 4.0);
-        ui.horizontal_wrapped(|ui| {
-            for p in shown {
-                let selected = app.theme_id == p.id;
-                if theme_card(ui, p, w, selected, app.accent_color()).clicked() {
-                    picked = Some(p.id.clone());
-                }
+    theme_grid(ui, |ui, w| {
+        for p in shown {
+            let selected = app.theme_id == p.id;
+            if theme_card(ui, p, w, selected, app.accent_color()).clicked() {
+                picked = Some(p.id.clone());
             }
-        });
+        }
     });
     if let Some(id) = picked {
         app.theme_id = id;
     }
 }
 
+/// A grid of theme cards: `cards` adds them, each as wide as it's told.
+fn theme_grid(ui: &mut Ui, cards: impl FnOnce(&mut Ui, f32)) {
+    let avail = ui.available_width();
+    let gap = 16.0;
+    let cols = ((avail + gap) / (200.0 + gap)).floor().max(1.0);
+    let w = ((avail + gap) / cols - gap).floor();
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(gap, gap + 4.0);
+        ui.horizontal_wrapped(|ui| cards(ui, w));
+    });
+}
+
+/// Settings › Themes: the themes installed on top of the app's own. A right-click on one
+/// has Remove.
+fn installed_themes(app: &mut App, ui: &mut Ui) {
+    let shown: Vec<&crate::preset::Preset> = FILTER.with_borrow_mut(|f| {
+        f.section = tr!("themes-installed").to_owned();
+        crate::preset::installed().into_iter().filter(|p| f.words.is_empty() || theme_match(&f.words, &f.section, &format!("{} {} {}", p.name, p.creators.join(" "), p.blurb))).collect()
+    });
+    if shown.is_empty() {
+        return;
+    }
+    FILTER.with_borrow_mut(|f| f.total += shown.len());
+    section_label(ui, tr!("themes-installed"), settings_value(None).as_deref());
+    ui.add_space(12.0);
+    let (mut picked, mut removed) = (None, None);
+    theme_grid(ui, |ui, w| {
+        for p in &shown {
+            let image = app.theme_image(&p.id);
+            let by = if p.creators.is_empty() { String::new() } else { tr!("extra-theme-author", name = p.creators.join(", ")) };
+            let tip = if p.source.is_empty() { String::new() } else { tr!("extra-theme-source", source = p.source.as_str()) };
+            let card = ThemeCard { name: &p.name, by: &by, tip: &tip, art: ThemeArt::Remote(image.as_deref()) };
+            let resp = theme_card_of(ui, card, w, app.theme_id == p.id, app.accent_color());
+            if resp.clicked() {
+                picked = Some(p.id.clone());
+            }
+            widgets::right_click_menu(&resp).show(|ui| {
+                widgets::menu_body(ui, 170.0);
+                if widgets::menu_action(ui, Some(icon::TRASH_2), tr!("themes-remove")) {
+                    removed = Some(p.id.clone());
+                }
+            });
+        }
+    });
+    if let Some(id) = picked {
+        app.theme_id = id;
+    }
+    if let Some(id) = removed {
+        app.remove_theme(&id);
+    }
+}
+
+/// Settings › Themes: the most downloaded themes where they're shared, installed and
+/// changed to with a click, then the way to the rest and to a theme in a file. Without
+/// the list (not there yet, or not to be had) it's only those two. While the site has no
+/// address, it's only the theme in a file, under the themes.
+fn community_themes(app: &mut App, ui: &mut Ui) {
+    let Some(gallery) = crate::themes_site::gallery_url() else {
+        let import = FILTER.with_borrow_mut(|f| {
+            f.section = tr!("settings-themes").to_owned();
+            let import = f.words.is_empty() || words_match(&f.words, &f.section, tr!("themes-import"));
+            f.total += usize::from(import);
+            import
+        });
+        if import {
+            ui.add_space(20.0);
+            if pill(ui, tr!("themes-import"), Some(icon::FOLDER_OPEN), false).clicked() {
+                app.pick_theme_file(ui.ctx());
+            }
+        }
+        return;
+    };
+    let title = tr!("themes-top");
+    // A search shows what's here already: it's the page itself that asks for the list.
+    let cards = if filtering() { app.top_themes_known() } else { app.top_themes(ui.ctx()) };
+    let (cards, browse, import) = FILTER.with_borrow_mut(|f| {
+        f.section = title.to_owned();
+        let cards: Vec<_> = cards.into_iter().filter(|c| f.words.is_empty() || theme_match(&f.words, &f.section, &format!("{} {}", c.name, c.owner))).collect();
+        let button = |label: &str| f.words.is_empty() || words_match(&f.words, &f.section, label);
+        (cards, button(tr!("themes-browse")), button(tr!("themes-import")))
+    });
+    if cards.is_empty() && !browse && !import {
+        return;
+    }
+    FILTER.with_borrow_mut(|f| f.total += cards.len() + usize::from(browse) + usize::from(import));
+    section_label(ui, title, settings_value(None).as_deref());
+    ui.add_space(12.0);
+    if !cards.is_empty() {
+        let (mut picked, mut wanted) = (None, None);
+        theme_grid(ui, |ui, w| {
+            for c in &cards {
+                let image = c.image.as_deref().and_then(crate::themes_site::image_url);
+                let downloads = tr!("themes-downloads", count = c.downloads);
+                let by = if c.owner.is_empty() { downloads } else { tr!("themes-by-and-downloads", name = c.owner.as_str(), downloads = downloads) };
+                let card = ThemeCard { name: &c.name, by: &by, tip: "", art: ThemeArt::Remote(image.as_deref()) };
+                if theme_card_of(ui, card, w, app.theme_id == c.slug, app.accent_color()).clicked() {
+                    // One that's here already is only picked.
+                    if crate::preset::is_installed(&c.slug) {
+                        picked = Some(c.slug.clone());
+                    } else {
+                        wanted = Some(c.slug.clone());
+                    }
+                }
+            }
+        });
+        if let Some(id) = picked {
+            app.theme_id = id;
+        }
+        if let Some(slug) = wanted {
+            app.install_theme(slug, false);
+        }
+        ui.add_space(16.0);
+    }
+    ui.horizontal(|ui| {
+        if browse && pill(ui, tr!("themes-browse"), Some(icon::LINK), false).clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(gallery.clone()));
+        }
+        if import && pill(ui, tr!("themes-import"), Some(icon::FOLDER_OPEN), false).clicked() {
+            app.pick_theme_file(ui.ctx());
+        }
+    });
+}
+
+/// What a theme's card says and shows.
+struct ThemeCard<'a> {
+    name: &'a str,
+    /// The line under the name.
+    by: &'a str,
+    /// Said when pointed at, if anything.
+    tip: &'a str,
+    art: ThemeArt<'a>,
+}
+
+/// Where a card's picture is from.
+enum ThemeArt<'a> {
+    /// A built-in theme's own screenshot, by its id.
+    Cover(&'a str),
+    /// A picture where themes are shared, if the theme has one there.
+    Remote(Option<&'a str>),
+}
+
 fn theme_card(ui: &mut Ui, p: &crate::preset::Preset, w: f32, selected: bool, accent: Color32) -> egui::Response {
+    let by = if p.creators.is_empty() { tr!("extra-built-in").to_owned() } else { tr!("extra-theme-author", name = p.creators.join(", ")) };
+    // Just where it comes from, on one small line: the card already has its name and maker.
+    let tip = tr!("extra-theme-source", source = p.source.as_str());
+    theme_card_of(ui, ThemeCard { name: &p.name, by: &by, tip: &tip, art: ThemeArt::Cover(&p.id) }, w, selected, accent)
+}
+
+fn theme_card_of(ui: &mut Ui, card: ThemeCard, w: f32, selected: bool, accent: Color32) -> egui::Response {
     let img_h = (w * 0.625).round();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, img_h + 52.0), Sense::click());
-    let resp = named(resp, &tr!("extra-theme-accessible-name", name = p.name.as_str())).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = named(resp, &tr!("extra-theme-accessible-name", name = card.name)).on_hover_cursor(egui::CursorIcon::PointingHand);
     if !ui.is_rect_visible(rect) {
         return resp;
     }
@@ -5972,9 +6390,10 @@ fn theme_card(ui: &mut Ui, p: &crate::preset::Preset, w: f32, selected: bool, ac
     let img = Rect::from_min_size(rect.min, vec2(w, img_h));
     let painter = ui.painter();
     painter.rect_filled(rect.expand(6.0), theme::corner(16.0), theme::glass(0.04 * h + 0.06 * s));
-    match crate::preset::cover(&p.id) {
-        Some(bytes) => {
-            egui::Image::from_bytes(format!("bytes://theme-cover/{}.jpg", p.id), bytes)
+    let cover = if let ThemeArt::Cover(id) = card.art { crate::preset::cover(id).map(|bytes| (id, bytes)) } else { None };
+    match cover {
+        Some((id, bytes)) => {
+            egui::Image::from_bytes(format!("bytes://theme-cover/{id}.jpg"), bytes)
                 .corner_radius(theme::corner(10.0))
                 .paint_at(ui, img);
         }
@@ -5990,6 +6409,15 @@ fn theme_card(ui: &mut Ui, p: &crate::preset::Preset, w: f32, selected: bool, ac
                 let a = if i == 1 { 0.9 } else { 0.35 };
                 painter.rect_filled(Rect::from_min_size(pos2(c.x - w * 0.02, y), vec2(w * len, img_h * 0.07)), 4.0, theme::with_alpha(Color32::WHITE, a));
             }
+            // Over it once it's loaded, cropped to the card: until then, or without one, the abstract.
+            if let ThemeArt::Remote(Some(url)) = card.art
+                && let Ok(egui::load::TexturePoll::Ready { texture }) = egui::Image::new(url).load_for_size(ui.ctx(), img.size())
+            {
+                let (have, want) = (texture.size.x / texture.size.y.max(1.0), img.width() / img.height());
+                let part = if have > want { vec2(want / have, 1.0) } else { vec2(1.0, have / want.max(f32::EPSILON)) };
+                let uv = Rect::from_center_size(pos2(0.5, 0.5), part);
+                egui::Image::from_texture(texture).uv(uv).corner_radius(theme::corner(10.0)).paint_at(ui, img);
+            }
         }
     }
     if h > 0.0 {
@@ -6002,12 +6430,13 @@ fn theme_card(ui: &mut Ui, p: &crate::preset::Preset, w: f32, selected: bool, ac
         widgets::icon_at(ui, badge, icon::CHECK, 14.0 * s, Color32::from_gray(15));
     }
     let name_y = img.bottom() + 10.0;
-    widgets::text_at(ui, pos2(rect.left() + 2.0, name_y), &p.name, theme::semibold(14.5), theme::text(), w - 4.0);
-    let by = if p.creators.is_empty() { tr!("extra-built-in").to_owned() } else { tr!("extra-theme-author", name = p.creators.join(", ")) };
-    widgets::text_at(ui, pos2(rect.left() + 2.0, name_y + 20.0), &by, theme::regular(12.0), theme::text_faint(), w - 4.0);
-    // Just where it comes from, on one small line: the card already has its name and maker.
+    widgets::text_at(ui, pos2(rect.left() + 2.0, name_y), card.name, theme::semibold(14.5), theme::text(), w - 4.0);
+    widgets::text_at(ui, pos2(rect.left() + 2.0, name_y + 20.0), card.by, theme::regular(12.0), theme::text_faint(), w - 4.0);
+    if card.tip.is_empty() {
+        return resp;
+    }
     resp.on_hover_ui(|ui| {
-        ui.add(egui::Label::new(egui::RichText::new(tr!("extra-theme-source", source = p.source.as_str())).font(theme::regular(12.0)).color(theme::text_dim())).extend());
+        ui.add(egui::Label::new(egui::RichText::new(card.tip).font(theme::regular(12.0)).color(theme::text_dim())).extend());
     })
 }
 
@@ -6015,8 +6444,26 @@ fn theme_card(ui: &mut Ui, p: &crate::preset::Preset, w: f32, selected: bool, ac
 mod settings_search_tests {
     use super::*;
 
-    fn words(q: &str) -> Vec<String> {
-        q.to_lowercase().split_whitespace().map(str::to_owned).collect()
+    #[test]
+    fn lyrics_language_search_ignores_accents_and_accepts_codes() {
+        let ro = LyricsLanguage::new("ro", "Română".into());
+        let de = LyricsLanguage::new("de", "Germană".into());
+        assert!(ro.matches("romana"));
+        assert!(ro.matches(&super::super::find::fold("MÂNĂ")));
+        assert!(de.matches("germana"));
+        assert!(de.matches("de"));
+        assert!(de.matches(""));
+        assert!(!de.matches("romana"));
+    }
+
+    use super::settings_words as words;
+
+    #[test]
+    fn settings_ignore_accents_in_queries_sections_and_labels() {
+        assert!(words_match(&words("redare automata"), "Redare", "Redare automată"));
+        assert!(words_match(&words("tastatura ÎNAINTE"), "Comenzi rapide de la tastatură", "Înainte"));
+        assert!(words_match(&words("automată"), "Redare", "Automata"));
+        assert!(!words_match(&words("redare manuala"), "Redare", "Redare automată"));
     }
 
     #[test]
@@ -6404,5 +6851,98 @@ mod pinned_device_tests {
         assert_eq!(ids(Some(&(Destination::Local(Some("b".into())), "USB Headset".into()))), ["a", "c"]);
         // A pin on something that isn't a listed card hides nothing.
         assert_eq!(ids(Some(&(Destination::Local(None), String::new()))), ["a", "b", "c"]);
+    }
+}
+
+#[cfg(test)]
+mod source_settings_tests {
+    use super::*;
+    use crate::sources::{AddError, UserSource};
+
+    fn source(url: &str, name: &str) -> UserSource {
+        UserSource { url: url.to_owned(), name: name.to_owned(), id: name.to_lowercase(), enabled: true, allow_downloads: true }
+    }
+
+    /// All the text drawn for the rows of `list`, in a search for `q`.
+    fn rows_drawn(list: &[UserSource], q: &str) -> String {
+        fn text(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push_str(t.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(all) => all.iter().for_each(|s| text(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+        let mut output = ctx.run_ui(raw, |ui| {
+            FILTER.set(SettingsFilter { words: q.to_lowercase().split_whitespace().map(str::to_owned).collect(), ..Default::default() });
+            settings_section(ui, "Sources", None, None, |ui| assert_eq!(source_rows(ui, list), None));
+            FILTER.take();
+        });
+        output.textures_delta.clear();
+        let mut out = String::new();
+        output.shapes.iter().for_each(|s| text(&s.shape, &mut out));
+        out
+    }
+
+    #[test]
+    fn a_row_shows_a_source_s_name_and_host_and_never_its_address() {
+        let list = [source("https://user:hunter2@example.com/t0ken/abc?key=s3cret", "My server"), source("http://127.0.0.1:8080/priv4te", "Other one")];
+        let drawn = rows_drawn(&list, "");
+        for shown in ["My server", "example.com", "Other one", "127.0.0.1"] {
+            assert!(drawn.contains(shown), "{shown} isn't in {drawn:?}");
+        }
+        for secret in ["t0ken", "abc", "s3cret", "hunter2", "priv4te", "8080", "https://", "http://"] {
+            assert!(!drawn.contains(secret), "{secret} is in {drawn:?}");
+        }
+        // A search finds a source by its name or its host, and leaves the others out.
+        let drawn = rows_drawn(&list, "example.com");
+        assert!(drawn.contains("My server") && !drawn.contains("Other one"), "{drawn:?}");
+        let drawn = rows_drawn(&list, "other");
+        assert!(drawn.contains("127.0.0.1") && !drawn.contains("My server"), "{drawn:?}");
+        // With none, there are no rows.
+        assert!(!rows_drawn(&[], "").contains("example.com"));
+    }
+
+    #[test]
+    fn a_change_is_made_to_the_row_it_was_asked_of() {
+        let list = || vec![source("https://example.com/a", "A"), source("https://example.com/b", "B"), source("https://example.com/c", "C")];
+        let after = |change: SourceChange| {
+            let mut list = list();
+            change.apply(&mut list);
+            list.iter().map(|s| format!("{}{}", s.name, if s.enabled { "" } else { " off" })).collect::<Vec<_>>().join(", ")
+        };
+        assert_eq!(after(SourceChange::Switch(1, false)), "A, B off, C");
+        assert_eq!(after(SourceChange::Swap(0, 1)), "B, A, C");
+        assert_eq!(after(SourceChange::Swap(2, 1)), "A, C, B");
+        assert_eq!(after(SourceChange::Remove(0)), "B, C");
+    }
+
+    #[test]
+    fn every_source_is_asked_about_before_it_is_added() {
+        let (first, second) = (source("https://example.com/a", "A"), source("https://example.com/b", "B"));
+        assert!(asks_before_adding(&[], &first));
+        // Not only the first.
+        assert!(asks_before_adding(std::slice::from_ref(&first), &second));
+        assert!(asks_before_adding(&[first.clone(), source("https://example.com/c", "C")], &second));
+        // One that's there already isn't asked about: it isn't added.
+        assert!(!asks_before_adding(&[first.clone(), second], &first));
+        // The question says what the source gets, and whose address it sees.
+        let body = tr!("dialog-add-source-body", name = "My server", host = "example.com");
+        assert!(body.contains("My server (example.com)") && body.contains("title and artist") && body.contains("up next") && body.contains("download") && body.contains("proxy"), "{body}");
+        assert!(!body.contains("length"), "{body}");
+    }
+
+    #[test]
+    fn each_reason_an_address_cant_be_added_has_its_own_words() {
+        let all = [AddError::BadAddress, AddError::Insecure, AddError::Unreachable, AddError::NotAddOn, AddError::NoSearch, AddError::Declined].map(source_error);
+        for (i, text) in all.iter().enumerate() {
+            assert!(!text.is_empty() && !all[..i].contains(text), "{text:?}");
+            // Nothing that says where to get one.
+            assert!(!text.contains("example") && !text.contains("www"), "{text:?}");
+        }
     }
 }

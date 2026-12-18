@@ -504,6 +504,7 @@ settings-proxy-not-found = tidak dapat menemukan alamat proxy tersebut.
 settings-proxy-restart-desc = Pengaturan proxy baru dipakai mulai dari peluncuran berikutnya.
 settings-dns = DNS over HTTPS
 settings-dns-desc = Cari alamat server lewat HTTPS sebagai pengganti DNS sistem. Diabaikan saat proxy aktif.
+settings-dns-desc-macos = Cari alamat server lewat HTTPS sebagai pengganti DNS sistem. Diabaikan saat proxy aktif; jendela login di macOS tetap memakai DNS sistem.
 settings-dns-system = Pakai DNS sistem
 settings-dns-cloudflare = Cloudflare (1.1.1.1)
 settings-dns-google = Google (8.8.8.8)
