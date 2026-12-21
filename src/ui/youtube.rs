@@ -118,7 +118,11 @@ pub(super) struct State {
     scrub_frac: Option<f32>,
     /// Recently watched YouTube IDs so Autoplay avoids looping back to the previous video.
     recent_watched: Vec<String>,
-    /// Pending playlist playback queue when user clicks Play All on a YouTube playlist.
+    /// Currently playing standalone YouTube video (pushed to `watch_history` on advance).
+    current_video: Option<YtVideo>,
+    /// Stack of previously played YouTube videos so Prev / `Shift+Alt+B` steps backward.
+    watch_history: Vec<YtVideo>,
+    /// Pending playlist playback queue when user clicks Play All on a YouTube playlist or Mix.
     playlist_queue: Vec<YtVideo>,
     /// Timestamp (egui time) when link-copied badge should clear.
     copied_until: f64,
@@ -169,6 +173,8 @@ impl Default for State {
             autoplay: true,
             scrub_frac: None,
             recent_watched: Vec::new(),
+            current_video: None,
+            watch_history: Vec::new(),
             playlist_queue: Vec::new(),
             copied_until: 0.0,
             captions_for: None,
@@ -377,23 +383,65 @@ impl State {
         }
     }
 
-    pub(super) fn next_autoplay_video(&mut self, current_id: Option<&str>) -> Option<YtVideo> {
-        if !self.autoplay {
-            return None;
+    /// Track the active YouTube video for Prev history and keep `playlist_queue` only while
+    /// navigating within that playlist/Mix.
+    pub(super) fn record_playing(&mut self, video: &YtVideo, push_history: bool) {
+        if push_history
+            && let Some(prev) = self.current_video.take()
+            && prev.id != video.id
+            && self.watch_history.last().is_none_or(|last| last.id != prev.id)
+        {
+            self.watch_history.push(prev);
+            if self.watch_history.len() > 50 {
+                self.watch_history.remove(0);
+            }
         }
-        // Advance through an active YouTube playlist queue first.
+        if !self.playlist_queue.is_empty() && !self.playlist_queue.iter().any(|v| v.id == video.id) {
+            self.playlist_queue.clear();
+        }
+        self.current_video = Some(video.clone());
+    }
+
+    /// Ordered upcoming videos for the active YouTube video (active playlist/Mix queue
+    /// first, otherwise Watch page recommendations).
+    pub(super) fn up_next_videos(&self, current_id: Option<&str>) -> Vec<YtVideo> {
+        if let Some(pos) = current_id.and_then(|cid| self.playlist_queue.iter().position(|v| v.id == cid)) {
+            let rest: Vec<YtVideo> = self.playlist_queue[pos + 1..].to_vec();
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+        self.watch_info
+            .as_ref()
+            .map(|w| w.related.iter().filter(|v| Some(v.id.as_str()) != current_id).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Pick the next video to play (works for both Autoplay and manual Next / `Shift+Alt+N`).
+    pub(super) fn next_video(&self, current_id: Option<&str>) -> Option<YtVideo> {
         if let Some(pos) = current_id.and_then(|cid| self.playlist_queue.iter().position(|v| v.id == cid))
             && let Some(next) = self.playlist_queue.get(pos + 1)
         {
             return Some(next.clone());
         }
-        // Otherwise pick the top unplayed recommendation from Watch metadata.
         let related = &self.watch_info.as_ref()?.related;
         related
             .iter()
             .find(|v| !v.is_live && Some(v.id.as_str()) != current_id && !self.recent_watched.iter().any(|r| r == &v.id))
             .or_else(|| related.iter().find(|v| !v.is_live && Some(v.id.as_str()) != current_id))
+            .or_else(|| related.iter().find(|v| Some(v.id.as_str()) != current_id))
             .cloned()
+    }
+
+    pub(super) fn next_autoplay_video(&mut self, current_id: Option<&str>) -> Option<YtVideo> {
+        if !self.autoplay {
+            return None;
+        }
+        self.next_video(current_id)
+    }
+
+    pub(super) fn take_prev_video(&mut self) -> Option<YtVideo> {
+        self.watch_history.pop()
     }
 
     pub(super) fn on_subscribed(&mut self, channel_id: &str, state: Option<bool>) {
@@ -605,10 +653,19 @@ fn submit_input(app: &mut App, pip: bool) {
     if raw.is_empty() {
         return;
     }
-    if let Some(id) = parse_video_id(&raw) {
+    let playlist_id = parse_playlist_id(&raw);
+    let video_id = parse_video_id(&raw);
+    // Open a Mix URL (`watch?v=...&list=RD...`) or standalone `/playlist?list=...` as a playlist/Mix page
+    // unless the user explicitly asked for Mini PiP on the video.
+    if !pip
+        && let Some(pid) = playlist_id.clone()
+        && (video_id.is_none() || crate::youtube::is_mix_id(&pid))
+    {
+        app.yt.open_playlist(&pid, &app.backend);
+    } else if let Some(id) = video_id {
         app.yt.opening = true;
         app.backend.request(Req::YouTubeOpen { video_id: id, pip });
-    } else if let Some(pid) = parse_playlist_id(&raw) {
+    } else if let Some(pid) = playlist_id {
         app.yt.open_playlist(&pid, &app.backend);
     } else {
         run_search(app, raw, app.yt.filter, app.yt.sort, None, false);
@@ -1192,9 +1249,13 @@ fn playlist_page(app: &mut App, ui: &mut Ui, playlist_id: &str) {
         loading_row(ui);
         return;
     }
-    let Some(page) = app.yt.playlist.page.clone() else {
+    let Some(page) = app.yt.playlist.page.clone().filter(|p| !p.title.is_empty() || !p.videos.is_empty()) else {
         let msg = if app.yt.playlist.error { crate::tr!("yt-search-failed") } else { crate::tr!("nav-empty") };
         ui.label(RichText::new(msg).font(theme::regular(13.5)).color(theme::text_dim()));
+        ui.add_space(8.0);
+        if widgets::pill(ui, crate::tr!("ui-try-again"), None, false).clicked() {
+            app.yt.refresh_active(&app.backend, app.logged_in);
+        }
         return;
     };
 
@@ -1556,9 +1617,15 @@ fn watch_player_stage(app: &mut App, ui: &mut Ui, track: &crate::model::Track, w
         let ctrl_r = Rect::from_min_max(pos2(bar_rect.left() + 10.0, bar_rect.top() + 18.0), pos2(bar_rect.right() - 10.0, bar_rect.bottom() - 4.0));
         let mut crow = fade.new_child(egui::UiBuilder::new().max_rect(ctrl_r));
         crow.horizontal_centered(|ui| {
+            if overlay_icon_btn(ui, icon::SKIP_BACK, crate::tr!("ui-previous")).clicked() {
+                app.prev();
+            }
             let play_icon = if app.playing() { icon::PAUSE } else { icon::PLAY };
             if overlay_icon_btn(ui, play_icon, if app.playing() { crate::tr!("ui-pause") } else { crate::tr!("ui-play") }).clicked() {
                 app.toggle();
+            }
+            if overlay_icon_btn(ui, icon::SKIP_FORWARD, crate::tr!("ui-next")).clicked() {
+                app.next();
             }
             ui.add_space(4.0);
             let vol = app.audio.volume();

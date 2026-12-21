@@ -248,7 +248,8 @@ pub fn parse_video_id(input: &str) -> Option<String> {
     id.filter(|id| valid_id(id))
 }
 
-/// Extract a YouTube playlist ID from a pasted playlist URL (`youtube.com/playlist?list=...`).
+/// Extract a YouTube playlist or Mix ID from a pasted URL
+/// (`youtube.com/playlist?list=...`, `youtube.com/watch?v=...&list=...`, or `youtu.be/...?list=...`).
 pub fn parse_playlist_id(input: &str) -> Option<String> {
     let raw = input.trim();
     if raw.is_empty() || raw.contains(char::is_whitespace) {
@@ -256,24 +257,46 @@ pub fn parse_playlist_id(input: &str) -> Option<String> {
     }
     let with_scheme = if raw.starts_with("http://") || raw.starts_with("https://") {
         raw.to_owned()
-    } else if raw.contains("youtube.com/") {
+    } else if raw.contains("youtube.com/") || raw.contains("youtu.be/") {
         format!("https://{raw}")
     } else {
         return None;
     };
     let url = reqwest::Url::parse(&with_scheme).ok()?;
     let host = url.host_str()?.to_ascii_lowercase();
-    if !host.ends_with("youtube.com") {
+    if !host.ends_with("youtube.com") && host != "youtu.be" {
         return None;
     }
     let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
-    if !matches!(segs.as_slice(), ["playlist"]) {
+    let allowed = host == "youtu.be" || matches!(segs.as_slice(), ["playlist"] | ["watch", ..]);
+    if !allowed {
         return None;
     }
     url.query_pairs()
         .find(|(k, _)| k == "list")
         .map(|(_, v)| v.into_owned())
         .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+}
+
+/// True for auto-generated YouTube Mix / Radio playlist IDs (`RD...`).
+pub fn is_mix_id(playlist_id: &str) -> bool {
+    playlist_id.starts_with("RD") || playlist_id.starts_with("VLRD")
+}
+
+/// Derive a seed video ID when a Mix ID embeds one (`RD<id>` or `RDAMVM<id>`).
+fn mix_seed_video_id(playlist_id: &str) -> Option<&str> {
+    let raw = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+    if let Some(rest) = raw.strip_prefix("RDAMVM")
+        && valid_id(rest)
+    {
+        return Some(rest);
+    }
+    if let Some(rest) = raw.strip_prefix("RD")
+        && valid_id(rest)
+    {
+        return Some(rest);
+    }
+    None
 }
 
 fn valid_id(s: &str) -> bool {
@@ -331,19 +354,50 @@ pub async fn channel(
     Ok(parse_channel(channel_id, &resp))
 }
 
-/// Fetch a YouTube Playlist page (header + videos + pagination).
+/// Fetch a YouTube Playlist or Mix page (header + videos + pagination).
+/// Auto-generated Mixes (`RD...`) are fetched via `youtubei/v1/next` because
+/// `browse("VLRD...")` returns an empty page on YouTube Web.
 pub async fn playlist(api: &Api, playlist_id: &str, continuation: Option<&str>, auth: bool) -> anyhow::Result<YtPlaylistPage> {
-    let browse_id = if playlist_id.starts_with("VL") {
-        playlist_id.to_owned()
-    } else {
-        format!("VL{playlist_id}")
-    };
-    let body = match continuation {
-        Some(token) => json!({ "continuation": token }),
-        None => json!({ "browseId": browse_id }),
-    };
-    let resp = api.call_youtube("browse", body, auth).await?;
-    Ok(parse_playlist(playlist_id, &resp))
+    let raw_id = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+    if let Some(token) = continuation {
+        let resp = api.call_youtube("browse", json!({ "continuation": token }), auth).await?;
+        return Ok(parse_playlist(raw_id, &resp));
+    }
+
+    let browse_id = format!("VL{raw_id}");
+    if is_mix_id(raw_id) {
+        let mut body = json!({ "playlistId": raw_id });
+        if let Some(seed) = mix_seed_video_id(raw_id) {
+            body["videoId"] = json!(seed);
+        }
+        if let Ok(resp) = api.call_youtube("next", body, auth).await {
+            let page = parse_playlist_panel(raw_id, &resp);
+            if !page.videos.is_empty() || !page.title.is_empty() {
+                return Ok(page);
+            }
+        }
+        // Fallback to browse in case this RDCLAK/etc. ID is a browsable playlist.
+        let resp = api.call_youtube("browse", json!({ "browseId": browse_id }), auth).await?;
+        let page = parse_playlist(raw_id, &resp);
+        anyhow::ensure!(!page.videos.is_empty() || !page.title.is_empty(), "mix playlist {raw_id} returned no items");
+        return Ok(page);
+    }
+
+    let resp = api.call_youtube("browse", json!({ "browseId": browse_id }), auth).await?;
+    let page = parse_playlist(raw_id, &resp);
+    if page.videos.is_empty() && page.title.is_empty() {
+        let mut body = json!({ "playlistId": raw_id });
+        if let Some(seed) = mix_seed_video_id(raw_id) {
+            body["videoId"] = json!(seed);
+        }
+        if let Ok(next_resp) = api.call_youtube("next", body, auth).await {
+            let panel = parse_playlist_panel(raw_id, &next_resp);
+            if !panel.videos.is_empty() || !panel.title.is_empty() {
+                return Ok(panel);
+            }
+        }
+    }
+    Ok(page)
 }
 
 /// Fallback first page of comments from `www.youtube.com/youtubei/v1/next`, for non-music
@@ -760,7 +814,11 @@ fn collect_playlists(v: &Value, out: &mut Vec<YtPlaylistCard>, seen: &mut HashSe
     }
     match v {
         Value::Object(map) => {
-            if let Some(pr) = map.get("playlistRenderer").or_else(|| map.get("gridPlaylistRenderer")) {
+            if let Some(pr) = map
+                .get("playlistRenderer")
+                .or_else(|| map.get("gridPlaylistRenderer"))
+                .or_else(|| map.get("radioRenderer"))
+            {
                 if let Some(pl) = parse_playlist_renderer(pr)
                     && seen.insert(pl.id.clone())
                 {
@@ -1178,6 +1236,35 @@ fn parse_playlist(fallback_id: &str, v: &Value) -> YtPlaylistPage {
         page.thumbs = parse_thumbs(&plh["playlistHeaderBanner"]["heroPlaylistThumbnailRenderer"]["thumbnail"]["thumbnails"]);
     }
 
+    if let Some(meta) = v.get("metadata").and_then(|m| m.get("playlistMetadataRenderer"))
+        && page.title.is_empty()
+    {
+        page.title = meta["title"].as_str().unwrap_or_default().to_owned();
+    }
+    if page.title.is_empty()
+        && let Some(items) = v["sidebar"]["playlistSidebarRenderer"]["items"].as_array()
+    {
+        for item in items {
+            if let Some(info) = item.get("playlistSidebarPrimaryInfoRenderer") {
+                if page.title.is_empty() {
+                    page.title = read_text(&info["title"]).unwrap_or_default();
+                }
+                if page.thumbs.is_empty() {
+                    page.thumbs = parse_thumbs(&info["thumbnailRenderer"]["playlistVideoThumbnailRenderer"]["thumbnail"]["thumbnails"]);
+                }
+                if page.subtitle.is_empty()
+                    && let Some(stats) = info["stats"].as_array()
+                {
+                    page.subtitle = stats
+                        .iter()
+                        .filter_map(read_text)
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                }
+            }
+        }
+    }
+
     let mut seen = HashSet::new();
     if let Some(actions) = v["onResponseReceivedActions"].as_array() {
         for act in actions {
@@ -1198,6 +1285,104 @@ fn parse_playlist(fallback_id: &str, v: &Value) -> YtPlaylistPage {
     }
     page.continuation = find_feed_continuation(v);
     page
+}
+
+/// Parse a YouTube Mix / Radio queue returned by `youtubei/v1/next` (`playlistPanelRenderer`).
+fn parse_playlist_panel(fallback_id: &str, v: &Value) -> YtPlaylistPage {
+    let mut page = YtPlaylistPage { id: fallback_id.to_owned(), ..Default::default() };
+    let panel = &v["contents"]["twoColumnWatchNextResults"]["playlist"]["playlist"];
+    if panel.is_null() {
+        return page;
+    }
+    page.title = panel["title"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| read_text(&panel["title"]))
+        .or_else(|| panel["titleText"].as_str().map(str::to_owned))
+        .or_else(|| read_text(&panel["titleText"]))
+        .unwrap_or_default();
+    page.channel = read_text(&panel["longBylineText"])
+        .or_else(|| read_text(&panel["shortBylineText"]))
+        .unwrap_or_default();
+    let count = panel["totalVideos"].as_u64().or_else(|| panel["numVideosText"].as_u64());
+    if let Some(s) = read_text(&panel["numVideosText"]) {
+        page.subtitle = s;
+    } else if let Some(n) = count {
+        page.subtitle = format!("{n} videos");
+    } else if panel["isInfinite"].as_bool() == Some(true) || is_mix_id(fallback_id) {
+        page.subtitle = "Mix".to_owned();
+    }
+
+    let mut seen = HashSet::new();
+    if let Some(items) = panel["contents"].as_array() {
+        for item in items {
+            let pvr = item
+                .get("playlistPanelVideoRenderer")
+                .or_else(|| item["playlistPanelVideoWrapperRenderer"]["primaryRenderer"].get("playlistPanelVideoRenderer"));
+            if let Some(vr) = pvr
+                && let Some(vid) = parse_playlist_panel_video(vr)
+                && seen.insert(vid.id.clone())
+            {
+                page.videos.push(vid);
+            }
+        }
+    }
+    if page.thumbs.is_empty()
+        && let Some(first) = page.videos.first()
+    {
+        page.thumbs.clone_from(&first.thumbs);
+    }
+    if page.subtitle.is_empty() && !page.videos.is_empty() {
+        page.subtitle = format!("{} videos", page.videos.len());
+    }
+    page
+}
+
+fn parse_playlist_panel_video(vr: &Value) -> Option<YtVideo> {
+    let id = vr["videoId"]
+        .as_str()
+        .or_else(|| vr["navigationEndpoint"]["watchEndpoint"]["videoId"].as_str())?
+        .to_owned();
+    if !valid_id(&id) {
+        return None;
+    }
+    let title = read_text(&vr["title"])?;
+    let byline = if !vr["shortBylineText"].is_null() {
+        &vr["shortBylineText"]
+    } else {
+        &vr["longBylineText"]
+    };
+    let channel = read_text(byline).unwrap_or_default();
+    let channel_id = byline["runs"][0]["navigationEndpoint"]["browseEndpoint"]["browseId"]
+        .as_str()
+        .map(str::to_owned);
+    let length = read_text(&vr["lengthText"]).unwrap_or_default();
+    let is_live = vr["badges"].as_array().is_some_and(|b| {
+        b.iter().any(|x| {
+            let r = &x["metadataBadgeRenderer"];
+            r["style"].as_str().is_some_and(|s| s.contains("LIVE"))
+                || r["label"].as_str().is_some_and(|l| l.eq_ignore_ascii_case("LIVE"))
+        })
+    });
+    let duration_secs = if is_live { None } else { parse_duration(&length) };
+    let duration_text = if is_live { "LIVE".to_owned() } else { length };
+    let mut thumbs = parse_thumbs(&vr["thumbnail"]["thumbnails"]);
+    if thumbs.is_empty() {
+        thumbs.push(Thumb { url: format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"), width: 480, height: 360 });
+    }
+    Some(YtVideo {
+        id,
+        title,
+        channel,
+        channel_id,
+        channel_avatar: None,
+        meta: if is_live { "LIVE".to_owned() } else { String::new() },
+        duration_text,
+        duration_secs,
+        is_live,
+        percent_watched: None,
+        thumbs,
+    })
 }
 
 fn parse_channel_renderer(cr: &Value) -> Option<YtChannelCard> {
@@ -1246,7 +1431,7 @@ fn parse_playlist_renderer(pr: &Value) -> Option<YtPlaylistCard> {
 
 fn parse_lockup_playlist(lv: &Value) -> Option<YtPlaylistCard> {
     let ct = lv["contentType"].as_str()?;
-    if ct != "LOCKUP_CONTENT_TYPE_PLAYLIST" {
+    if !matches!(ct, "LOCKUP_CONTENT_TYPE_PLAYLIST" | "LOCKUP_CONTENT_TYPE_MIX") {
         return None;
     }
     let id = lv["contentId"].as_str()?.to_owned();
@@ -1259,9 +1444,14 @@ fn parse_lockup_playlist(lv: &Value) -> Option<YtPlaylistCard> {
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    let thumbs = parse_thumbs(&lv["contentImage"]["collectionThumbnailViewModel"]["primaryThumbnail"]["thumbnailViewModel"]["image"]["sources"]);
-    let video_count = lv["contentImage"]["collectionThumbnailViewModel"]["primaryThumbnail"]["thumbnailViewModel"]["overlays"]
+    let mut thumbs = parse_thumbs(&lv["contentImage"]["collectionThumbnailViewModel"]["primaryThumbnail"]["thumbnailViewModel"]["image"]["sources"]);
+    if thumbs.is_empty() {
+        thumbs = parse_thumbs(&lv["contentImage"]["thumbnailViewModel"]["image"]["sources"]);
+    }
+    let overlays = lv["contentImage"]["collectionThumbnailViewModel"]["primaryThumbnail"]["thumbnailViewModel"]["overlays"]
         .as_array()
+        .or_else(|| lv["contentImage"]["thumbnailViewModel"]["overlays"].as_array());
+    let video_count = overlays
         .into_iter()
         .flatten()
         .find_map(|o| {
@@ -1270,7 +1460,7 @@ fn parse_lockup_playlist(lv: &Value) -> Option<YtPlaylistCard> {
                 .and_then(|b| b.first())
                 .and_then(|b| b["thumbnailBadgeViewModel"]["text"].as_str())
         })
-        .unwrap_or_default()
+        .unwrap_or(if ct == "LOCKUP_CONTENT_TYPE_MIX" { "Mix" } else { "" })
         .to_owned();
     Some(YtPlaylistCard { id, title, channel, channel_id: None, video_count, thumbs })
 }
@@ -1524,7 +1714,100 @@ mod tests {
         assert_eq!(parse_video_id("https://www.youtube.com/shorts/jfKfPfyJRdk"), Some("jfKfPfyJRdk".into()));
         assert_eq!(parse_video_id("lofi girl live"), None);
         assert_eq!(parse_playlist_id("https://www.youtube.com/playlist?list=PL123abc_-XYZ"), Some("PL123abc_-XYZ".into()));
-        assert_eq!(parse_playlist_id("https://www.youtube.com/watch?v=jfKfPfyJRdk&list=PL123"), None);
+        assert_eq!(parse_playlist_id("https://www.youtube.com/watch?v=jfKfPfyJRdk&list=RDjfKfPfyJRdk"), Some("RDjfKfPfyJRdk".into()));
+        assert_eq!(parse_playlist_id("https://youtu.be/jfKfPfyJRdk?list=PL123"), Some("PL123".into()));
+        assert!(is_mix_id("RDjfKfPfyJRdk"));
+        assert!(is_mix_id("RDMM"));
+        assert!(!is_mix_id("PL123abc_-XYZ"));
+        assert_eq!(mix_seed_video_id("RDjfKfPfyJRdk"), Some("jfKfPfyJRdk"));
+        assert_eq!(mix_seed_video_id("RDAMVMjfKfPfyJRdk"), Some("jfKfPfyJRdk"));
+        assert_eq!(mix_seed_video_id("RDMM"), None);
+    }
+
+    #[test]
+    fn parses_mix_search_cards_and_playlist_panel() {
+        let search = json!({
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "itemSectionRenderer": {
+                                    "contents": [
+                                        {
+                                            "radioRenderer": {
+                                                "playlistId": "RDjfKfPfyJRdk",
+                                                "title": { "simpleText": "Mix - Hivi!" },
+                                                "shortBylineText": { "runs": [{ "text": "YouTube" }] },
+                                                "videoCountShortText": { "simpleText": "50+" },
+                                                "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/jfKfPfyJRdk/hqdefault.jpg", "width": 480, "height": 360 }] }
+                                            }
+                                        },
+                                        {
+                                            "lockupViewModel": {
+                                                "contentId": "RDEM12345",
+                                                "contentType": "LOCKUP_CONTENT_TYPE_MIX",
+                                                "metadata": { "lockupMetadataViewModel": { "title": { "content": "Mix - Indie ID" } } },
+                                                "contentImage": { "thumbnailViewModel": { "image": { "sources": [{ "url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", "width": 480, "height": 360 }] } } }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let res = parse_search_page(&search);
+        assert_eq!(res.playlists.len(), 2);
+        assert_eq!(res.playlists[0].id, "RDjfKfPfyJRdk");
+        assert_eq!(res.playlists[0].title, "Mix - Hivi!");
+        assert_eq!(res.playlists[1].id, "RDEM12345");
+        assert_eq!(res.playlists[1].video_count, "Mix");
+
+        let next = json!({
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "playlist": {
+                        "playlist": {
+                            "title": "Mix - Hivi!",
+                            "isInfinite": true,
+                            "contents": [
+                                {
+                                    "playlistPanelVideoRenderer": {
+                                        "videoId": "jfKfPfyJRdk",
+                                        "title": { "simpleText": "Satu-Satunya" },
+                                        "shortBylineText": { "runs": [{ "text": "Hivi!" }] },
+                                        "lengthText": { "simpleText": "5:20" },
+                                        "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/jfKfPfyJRdk/hqdefault.jpg", "width": 480, "height": 360 }] }
+                                    }
+                                },
+                                {
+                                    "playlistPanelVideoWrapperRenderer": {
+                                        "primaryRenderer": {
+                                            "playlistPanelVideoRenderer": {
+                                                "videoId": "dQw4w9WgXcQ",
+                                                "title": { "runs": [{ "text": "Siapkah Kau Tuk Jatuh Cinta Lagi" }] },
+                                                "shortBylineText": { "runs": [{ "text": "Hivi!" }] },
+                                                "lengthText": { "simpleText": "4:40" }
+                                            }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let page = parse_playlist_panel("RDjfKfPfyJRdk", &next);
+        assert_eq!(page.title, "Mix - Hivi!");
+        assert_eq!(page.subtitle, "Mix");
+        assert_eq!(page.videos.len(), 2);
+        assert_eq!(page.videos[0].duration_secs, Some(320));
+        assert_eq!(page.videos[1].title, "Siapkah Kau Tuk Jatuh Cinta Lagi");
+        assert!(!page.thumbs.is_empty());
     }
 
     #[test]

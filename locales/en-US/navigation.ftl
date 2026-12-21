@@ -118,3 +118,6 @@ yt-subtitles-off = Off
 yt-subtitles-auto = { $name } (auto)
 yt-subtitles-none = No subtitles available
 yt-subtitles-loading = Loading subtitles…
+yt-next-prefix = Next: { $title }
+yt-audio-mode = Audio mini player
+yt-video-mode = Video PiP

@@ -659,6 +659,12 @@ pub struct Mini {
     drawer: StripDrawer,
     /// True when the strip's drawer opens above the strip (strip stays anchored at the bottom).
     drawer_up: bool,
+    /// Collapsible Up Next drawer open in Video PiP mode.
+    pip_up_next: bool,
+    /// True when the Video PiP Up Next drawer opens above the video (video stays anchored).
+    pip_up_next_up: bool,
+    /// Height (points) of the Video PiP Up Next drawer.
+    pip_up_next_h: f32,
     /// Height (points) of the strip's drawer, updated when the user resizes it vertically.
     strip_drawer_h: f32,
     /// Font size (points) used in the strip's lyrics drawer.
@@ -772,6 +778,9 @@ impl Mini {
             up: true,
             drawer: StripDrawer::None,
             drawer_up: false,
+            pip_up_next: false,
+            pip_up_next_up: false,
+            pip_up_next_h: UP_NEXT_H,
             strip_drawer_h: get("mini_strip_drawer_h")
                 .and_then(|v| v.parse::<f32>().ok())
                 .filter(|v| !v.is_nan())
@@ -818,7 +827,7 @@ impl Mini {
     /// dragged, and any other resize gets it once it's over (keeping the side changed),
     /// as does a video of another shape coming on.
     fn keep_shape(&mut self, ctx: &egui::Context, now: f64, still: bool) {
-        let ratio = self.video_shape.filter(|_| still && self.showing() && video_active() && self.switch.is_none());
+        let ratio = self.video_shape.filter(|_| still && self.showing() && video_active() && self.switch.is_none() && !self.pip_up_next);
         #[cfg(windows)]
         {
             let px = ctx.pixels_per_point();
@@ -967,6 +976,99 @@ impl Mini {
     /// asked for the strip goes by it; its saved place keeps the strip's own height.
     fn strip_h(&self) -> f32 {
         mini_size().y + if self.drawer_open() && !pill_active() && !video_active() { self.strip_drawer_h } else { 0.0 }
+    }
+
+    pub(super) fn toggle_pip_up_next(&mut self, ctx: &egui::Context) {
+        if !self.showing() || !video_active() {
+            return;
+        }
+        let next = !self.pip_up_next;
+        self.pip_up_next = next;
+        let outer = ctx.input(|i| i.viewport().outer_rect);
+        let cur = ctx.content_rect().size();
+        let area = self.work_area.or_else(|| (self.screens.work_area)().map(|a| {
+            let ppp = ctx.pixels_per_point();
+            Rect::from_min_max(a.min / ppp, a.max / ppp)
+        }));
+        if next {
+            self.pip_up_next_up = outer.zip(area).is_some_and(|(o, a)| strip_opens_up(o, self.pip_up_next_h, a));
+            let target_h = (cur.y + self.pip_up_next_h).min(VIDEO_MAX.y + DRAWER_MAX_H);
+            if let (Some(o), Some(a)) = (outer, area) {
+                if self.pip_up_next_up {
+                    let top = (o.min.y - self.pip_up_next_h).max(a.top());
+                    if (o.min.y - top).abs() > 0.5 {
+                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(o.min.x, top)));
+                    }
+                } else {
+                    let lift = lift_for(o, self.pip_up_next_h, a);
+                    if lift > 0.0 {
+                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(o.min - vec2(0.0, lift)));
+                    }
+                }
+            }
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(VIDEO_MIN.x, VIDEO_MIN.y + DRAWER_MIN_H)));
+            ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(vec2(VIDEO_MAX.x, VIDEO_MAX.y + DRAWER_MAX_H)));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(cur.x, target_h)));
+        } else {
+            let was_up = std::mem::take(&mut self.pip_up_next_up);
+            let video_h = (cur.y - self.pip_up_next_h).clamp(VIDEO_MIN.y, VIDEO_MAX.y);
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(VIDEO_MIN));
+            ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(VIDEO_MAX));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(cur.x, video_h)));
+            if was_up && let Some(o) = outer {
+                let drop_y = (cur.y - video_h).max(0.0);
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(o.min.x, o.min.y + drop_y)));
+            }
+        }
+    }
+
+    /// Flip directly between Audio Strip and Video PiP without returning to the full window
+    /// or overwriting the saved full-window geometry.
+    pub(super) fn switch_video_mode(&mut self, ctx: &egui::Context, to_video: bool, now: f64) {
+        if !self.showing() || self.switch.is_some() || video_active() == to_video {
+            return;
+        }
+        // Save the outgoing mode's collapsed place before flipping `VIDEO`.
+        if let Some(p) = Place::current(ctx) {
+            let mut clean = self.unlifted(ctx, clamp_size(p));
+            if video_active() && self.pip_up_next {
+                clean.h = (clean.h - self.pip_up_next_h).clamp(VIDEO_MIN.y, VIDEO_MAX.y);
+                if self.pip_up_next_up {
+                    clean.y += (self.pip_up_next_h * ctx.pixels_per_point()).round();
+                }
+            }
+            self.set_place(clean);
+        }
+        self.drawer = StripDrawer::None;
+        self.drawer_up = false;
+        self.pip_up_next = false;
+        self.pip_up_next_up = false;
+        self.up_next_lift = None;
+        self.search_focus = false;
+        self.search_sel = None;
+        self.shaped = None;
+        self.sized = None;
+        self.asked_from = None;
+        VIDEO.store(to_video, std::sync::atomic::Ordering::Relaxed);
+        if pill_active() {
+            ctx.send_viewport_cmd(ViewportCommand::Decorations(!to_video && !titlebar::custom()));
+            self.shape = None;
+            crate::fullscreen::set_window_shape(None);
+        }
+        let target = match self.place() {
+            Some(p) if self.visible(p, frame(ctx), pad()) => p,
+            _ => {
+                let here = Place::current(ctx);
+                let scale = here.map_or(1.0, |h| h.scale);
+                let area = (self.screens.work_area)()
+                    .or_else(|| here.map(|h| h.rect_px(frame(ctx))))
+                    .unwrap_or(Rect::from_min_size(Pos2::ZERO, mini_size() * scale));
+                corner_place(area, frame(ctx), scale, ctx.zoom_factor())
+            }
+        };
+        let step = self.go(ctx, target, false, true);
+        self.switch = Some(Switch { to_mini: true, step, since: now, from: ctx.content_rect().size() });
+        ctx.request_repaint();
     }
 
     /// Show, switch, or hide the strip's drawer (Up next or lyrics), growing or shrinking
@@ -1248,6 +1350,8 @@ impl Mini {
         // The strip opens without its drawer, at its usual height.
         self.drawer = StripDrawer::None;
         self.drawer_up = false;
+        self.pip_up_next = false;
+        self.pip_up_next_up = false;
         self.search_focus = false;
         self.search_sel = None;
         #[cfg(windows)]
@@ -1516,8 +1620,10 @@ impl Mini {
             if self.drawer_open() && !pill_active() && !video_active() && p.h >= SIZE.y + DRAWER_MIN_H - 1.0 {
                 self.strip_drawer_h = (p.h - SIZE.y).clamp(DRAWER_MIN_H, DRAWER_MAX_H);
             }
-            let p = self.unlifted(ctx, clamp_size(p));
-            self.set_place(p);
+            if !(video_active() && self.pip_up_next) {
+                let p = self.unlifted(ctx, clamp_size(p));
+                self.set_place(p);
+            }
         }
         // Full screen fills the monitor whatever the zoom: no minimum then.
         let fullscreen = fullscreen || ctx.input(|i| i.viewport().fullscreen == Some(true));
@@ -1851,16 +1957,18 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
             icon_at(ui, art.center(), icon::MUSIC, 28.0, theme::text_faint());
         }
     }
+    let has_video_switch = app.shown_video().is_some();
     let step = 26.0;
-    let count = if own_close_button() {
+    let base_count = if own_close_button() {
         if cfg!(windows) { 7.0 } else { 6.0 }
     } else if cfg!(windows) {
         6.0
     } else {
         5.0
     };
+    let count = base_count + if has_video_switch { 1.0 } else { 0.0 };
     let opacity_rect = cfg!(windows).then(|| {
-        let idx = if own_close_button() { 6.0 } else { 5.0 };
+        let idx = if own_close_button() { 6.0 } else { 5.0 } + if has_video_switch { 1.0 } else { 0.0 };
         Rect::from_min_size(pos2(r.right() - 6.0 - step * idx - 25.0, r.top() + 6.0), vec2(25.0, 28.0))
     });
     let over_opacity = opacity_rect.is_some_and(|op| ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| op.contains(p)));
@@ -1877,7 +1985,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     let scope = ui.scope_id();
     // By a key, not the label: the pin's changes, and its focus has to stay.
     let btn_id = move |key: &str| scope.with(("mini-btn", key));
-    let focused = ctx.memory(|m| m.focused()).is_some_and(|f| ["close", "full", "pin", "up-next", "lyrics", "search", "opacity"].iter().any(|k| btn_id(k) == f));
+    let focused = ctx.memory(|m| m.focused()).is_some_and(|f| ["close", "full", "pin", "up-next", "lyrics", "search", "pip", "opacity"].iter().any(|k| btn_id(k) == f));
     let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
     let reveal = theme::anim_bool(&ctx, "mini-btns", over || focused, 0.15);
 
@@ -1955,6 +2063,9 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
                 app.suggest_due = Some(now);
             }
         }
+    }
+    if has_video_switch && top_btn(ui, icon::PICTURE_IN_PICTURE, "pip", crate::tr!("yt-video-mode"), false, false) {
+        app.mini.switch_video_mode(&ctx, true, now);
     }
     #[cfg(windows)]
     {
@@ -3858,25 +3969,64 @@ fn card_seek(app: &mut App, ui: &mut Ui, line: Rect, track: Option<&crate::model
 }
 
 /// Picture in picture: the video filling the window (its cover for a song that plays
-/// after it). Pointed at, previous / play / next over it, pin, the full window and close
-/// at the top right, and a seek line. Drag to move, double-click for the full window.
+/// after it). Pointed at, title / next preview, previous / play / next, pin, Up Next
+/// drawer (`Q`), audio strip toggle, CC (`C`), full window and close, plus a seek line.
+/// Drag to move, double-click for the full window.
 pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
     let ctx = ui.ctx().clone();
-    let r = ctx.content_rect();
+    let full = ctx.content_rect();
+    let drawer_showing = app.mini.pip_up_next && full.height() > VIDEO_MIN.y + 40.0;
+    let (r, drawer_area) = if drawer_showing && app.mini.pip_up_next_up {
+        let dh = (full.height() - VIDEO_MIN.y).min(app.mini.pip_up_next_h);
+        let split = full.top() + dh;
+        (
+            Rect::from_min_max(pos2(full.left(), split), full.max),
+            Some(Rect::from_min_max(full.min, pos2(full.right(), split))),
+        )
+    } else if drawer_showing {
+        let dh = (full.height() - VIDEO_MIN.y).min(app.mini.pip_up_next_h);
+        let split = full.bottom() - dh;
+        (
+            Rect::from_min_max(full.min, pos2(full.right(), split)),
+            Some(Rect::from_min_max(pos2(full.left(), split), full.max)),
+        )
+    } else {
+        (full, None)
+    };
     if titlebar::drag_strip(ui, r, "pip").double_clicked() {
         app.actions.push(Action::Mini(false));
     }
-    ui.painter().rect_filled(r, 0.0, Color32::BLACK);
+    ui.painter().rect_filled(full, 0.0, Color32::BLACK);
+    if let Some(area) = drawer_area {
+        ui.painter().rect_filled(area, 0.0, theme::panel(0.95));
+        let sep_y = if app.mini.pip_up_next_up { area.bottom() } else { area.top() };
+        ui.painter().line_segment([pos2(area.left(), sep_y), pos2(area.right(), sep_y)], egui::Stroke::new(1.0, theme::glass(0.14)));
+        pip_up_next_list(app, ui, area);
+    }
+
     let track = app.current().cloned();
     let is_live = track.as_ref().is_some_and(|t| app.is_live_playing(&t.id));
+    let is_yt = track.as_ref().is_some_and(|t| app.is_youtube_playing(&t.id));
     let video = app.shown_video().cloned();
     let is_yt_vod = !is_live && video.as_ref().is_some_and(|v| app.is_youtube_playing(&v.id));
-    if is_yt_vod
-        && !ctx.egui_wants_keyboard_input()
-        && ui.input(|i| !i.modifiers.any() && i.key_pressed(egui::Key::C))
-        && let Some(v) = &video
-    {
-        app.yt.toggle_captions(&v.id, &app.backend);
+    if !ctx.egui_wants_keyboard_input() {
+        let (cc, q, esc) = ui.input(|i| {
+            let no_mod = !i.modifiers.any();
+            (
+                no_mod && i.key_pressed(egui::Key::C),
+                no_mod && i.key_pressed(egui::Key::Q),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if cc && is_yt_vod && let Some(v) = &video {
+            app.yt.toggle_captions(&v.id, &app.backend);
+        }
+        if q {
+            app.mini.toggle_pip_up_next(&ctx);
+        }
+        if esc && app.mini.pip_up_next && !egui::Popup::is_any_open(&ctx) {
+            app.mini.toggle_pip_up_next(&ctx);
+        }
     }
     let frame = video.as_ref().and_then(|t| super::nowplaying::video_frame(app, &ctx, t));
     // The window takes its shape (see `keep_shape`); a song without a video leaves it be.
@@ -3915,7 +4065,7 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
     }
 
     // The controls, while pointed at (or one has the keyboard).
-    let keys = ["prev", "play", "next", "pin", "full", "close", "opacity", "cc"];
+    let keys = ["prev", "play", "next", "pin", "full", "close", "opacity", "audio", "queue", "cc"];
     let btn_id = |key: &str| egui::Id::unique(("pip-btn", key));
     let focused = ctx.memory(|m| m.focused()).is_some_and(|f| keys.iter().any(|k| btn_id(k) == f));
     let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
@@ -3961,7 +4111,8 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
         app.toggle();
     }
 
-    // Top right: close (with no system frame to have one), the full window, pin.
+    // Top right: close (with no system frame to have one), the full window, pin, opacity,
+    // audio strip toggle, Up Next drawer (`Q`), CC (`C`).
     let mut x = r.right() - 22.0;
     let mut corner = |ui: &mut Ui, glyph: char, key: &str, name: &str| -> bool {
         let resp = btn(ui, pos2(x, r.top() + 22.0), 32.0, key, name);
@@ -4003,6 +4154,28 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
         }
         x -= 36.0;
     }
+    if !pill_active() {
+        let c = pos2(x, r.top() + 22.0);
+        let resp = btn(ui, c, 32.0, "audio", crate::tr!("yt-audio-mode"));
+        icon_at(ui, c, icon::MUSIC, 15.0, white);
+        if live(&resp) {
+            app.mini.switch_video_mode(&ctx, false, now);
+            return;
+        }
+        x -= 36.0;
+    }
+    {
+        let q_on = app.mini.pip_up_next;
+        let tip = crate::tr!("player-with-shortcut", action = crate::tr!("ui-up-next"), key = "Q");
+        let c = pos2(x, r.top() + 22.0);
+        let resp = btn(ui, c, 32.0, "queue", &tip);
+        let col = if q_on { app.accent_color().gamma_multiply(reveal) } else { white };
+        icon_at(ui, c, icon::LIST_MUSIC, 15.0, col);
+        if live(&resp) {
+            app.mini.toggle_pip_up_next(&ctx);
+        }
+        x -= 36.0;
+    }
     if is_yt_vod
         && let Some(v) = &video
     {
@@ -4015,6 +4188,26 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
         ui.painter().galley(c - g.size() / 2.0, g, col);
         let max_h = (r.height() - 48.0).clamp(110.0, 240.0);
         super::youtube::captions_popup(app, &resp, &v.id, egui::RectAlign::BOTTOM_END, max_h);
+        x -= 36.0;
+    }
+
+    // Top-left hover info strip: current title + Next title preview.
+    let info_left = r.left() + if is_live { 66.0 } else { 12.0 };
+    let info_w = (x - info_left).max(0.0);
+    if info_w >= 80.0
+        && let Some(t) = &track
+    {
+        let next_title = if is_yt {
+            app.yt.next_video(Some(&t.id)).map(|v| v.title)
+        } else {
+            app.queue.upcoming().map(|n| n.title.clone())
+        };
+        let top_y = r.top() + 10.0;
+        text_at(ui, pos2(info_left, top_y), &t.title, theme::semibold(12.0), white, info_w);
+        if let Some(nt) = next_title {
+            let line = crate::tr!("yt-next-prefix", title = nt.as_str());
+            text_at(ui, pos2(info_left, top_y + 16.0), &line, theme::regular(11.0), Color32::WHITE.gamma_multiply(0.78 * reveal), info_w);
+        }
     }
 
     if is_live {
@@ -4024,6 +4217,53 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
         let mut faded = ui.new_child(egui::UiBuilder::new().max_rect(r));
         faded.multiply_opacity(reveal);
         seek_line(app, &mut faded, r, track.as_ref());
+    }
+}
+
+/// Collapsible Up Next drawer inside Video PiP: shows upcoming YouTube Mix/related videos
+/// (or the music queue when a music video is playing).
+fn pip_up_next_list(app: &mut App, ui: &mut Ui, area: Rect) {
+    let cur_id = app.current_id().map(str::to_owned);
+    if !cur_id.as_deref().is_some_and(|id| app.is_youtube_playing(id)) {
+        up_next_list(app, ui, area);
+        return;
+    }
+    let items = app.yt.up_next_videos(cur_id.as_deref());
+    if items.is_empty() {
+        text_at(ui, area.min + vec2(14.0, 12.0), crate::tr!("ui-empty-queue"), theme::regular(12.5), theme::text_dim(), area.width() - 28.0);
+        return;
+    }
+    let mut list = ui.new_child(egui::UiBuilder::new().max_rect(area.shrink(6.0)));
+    list.spacing_mut().item_spacing.y = 2.0;
+    let mut pick = None;
+    let row_h = 46.0;
+    egui::ScrollArea::vertical().id_salt("pip-yt-up-next").auto_shrink(false).show_rows(&mut list, row_h, items.len(), |ui, rows| {
+        for i in rows {
+            let v = &items[i];
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+            let resp = named(resp, &v.title).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, 6.0, theme::glass(0.10));
+            }
+            let tw = ((row_h - 8.0) * 16.0 / 9.0).round();
+            let art = Rect::from_min_size(rect.min + Vec2::splat(4.0), vec2(tw, row_h - 8.0));
+            widgets::paint_yt_thumb(ui, art, &v.thumbs, theme::thumb_radius(), 1.0);
+            let x = art.right() + 10.0;
+            let right_w = if v.duration_text.is_empty() { 8.0 } else { 48.0 };
+            let w = (rect.right() - x - right_w).max(20.0);
+            text_at(ui, pos2(x, rect.top() + 6.0), &v.title, theme::semibold(12.0), theme::text(), w);
+            text_at(ui, pos2(x, rect.top() + 24.0), &v.channel, theme::regular(11.0), theme::text_dim(), w);
+            if !v.duration_text.is_empty() {
+                let col = if v.is_live { theme::RED } else { theme::text_faint() };
+                text_at(ui, pos2(rect.right() - 44.0, rect.top() + 16.0), &v.duration_text, theme::regular(10.5), col, 40.0);
+            }
+            if resp.clicked() {
+                pick = Some(v.clone());
+            }
+        }
+    });
+    if let Some(video) = pick {
+        app.play_youtube_with_history(video, false, true);
     }
 }
 

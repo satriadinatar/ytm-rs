@@ -103,7 +103,7 @@ pub(crate) fn adts_at(data: &[u8], off: usize) -> Option<Adts> {
 }
 
 /// Where a segment's frames start (after its ID3 tag), and the start time the tag gives.
-fn id3(data: &[u8]) -> (usize, Option<f64>) {
+pub(crate) fn id3(data: &[u8]) -> (usize, Option<f64>) {
     if data.len() < 10 || &data[..3] != b"ID3" {
         return (0, None);
     }

@@ -101,6 +101,7 @@ pub struct AvContext {
     video_pid: Option<Pid>,
     audio: Vec<u8>,
     video: Vec<u8>,
+    seen_streams: Vec<u8>,
 }
 
 impl demultiplex::DemuxContext for AvContext {
@@ -114,15 +115,24 @@ impl demultiplex::DemuxContext for AvContext {
         match request {
             FilterRequest::ByPid(Pid::PAT) => AvFilter::Pat(PatPacketFilter::default()),
             FilterRequest::Pmt { pid, program_number } => AvFilter::Pmt(PmtPacketFilter::new(pid, program_number)),
-            FilterRequest::ByStream { stream_type: StreamType::ADTS, stream_info, .. }
-                if *self.audio_pid.get_or_insert(stream_info.elementary_pid()) == stream_info.elementary_pid() =>
-            {
-                AvFilter::Audio(PesPacketFilter::new(AvAudioConsumer))
-            }
-            FilterRequest::ByStream { stream_type: StreamType::H264, stream_info, .. }
-                if *self.video_pid.get_or_insert(stream_info.elementary_pid()) == stream_info.elementary_pid() =>
-            {
-                AvFilter::Video(PesPacketFilter::new(AvVideoConsumer))
+            FilterRequest::ByStream { stream_type, stream_info, .. } => {
+                let raw = stream_type.0;
+                if !self.seen_streams.contains(&raw) {
+                    self.seen_streams.push(raw);
+                }
+                match stream_type {
+                    StreamType::ADTS
+                        if *self.audio_pid.get_or_insert(stream_info.elementary_pid()) == stream_info.elementary_pid() =>
+                    {
+                        AvFilter::Audio(PesPacketFilter::new(AvAudioConsumer))
+                    }
+                    StreamType::H264
+                        if *self.video_pid.get_or_insert(stream_info.elementary_pid()) == stream_info.elementary_pid() =>
+                    {
+                        AvFilter::Video(PesPacketFilter::new(AvVideoConsumer))
+                    }
+                    _ => AvFilter::Ignore(NullPacketFilter::default()),
+                }
             }
             _ => AvFilter::Ignore(NullPacketFilter::default()),
         }
@@ -171,6 +181,9 @@ pub(crate) fn unpack_av(segment: &[u8]) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
     );
     let mut ctx = AvContext::default();
     Demultiplex::new(&mut ctx).push(&mut ctx, segment);
+    if ctx.audio.is_empty() && !ctx.seen_streams.is_empty() {
+        log::debug!("mpeg-ts segment had no ADTS audio; PMT stream types: {:02X?}", ctx.seen_streams);
+    }
     Ok((ctx.audio, ctx.video))
 }
 

@@ -1002,24 +1002,29 @@ impl App {
     /// Opens the dedicated YouTube Watch page (with description, comments, and recommended
     /// videos), or pops directly into Mini PiP (capped at 720p30) when `pip` is true.
     pub(super) fn play_youtube(&mut self, video: crate::youtube::YtVideo, pip: bool) {
+        self.play_youtube_with_history(video, pip, true);
+    }
+
+    pub(super) fn play_youtube_with_history(&mut self, video: crate::youtube::YtVideo, pip: bool, push_history: bool) {
         self.drop_pending_play();
         self.queue_source = None;
         self.queue_list = None;
         self.radio_pending = None;
+        self.yt.record_playing(&video, push_history);
         self.yt_playing = Some((video.id.clone(), video.is_live));
         let track = video.to_track();
         self.queue.replace(vec![track], 0, None);
         self.choose_video(true);
         self.np_open = false;
         self.settings_open = false;
-        if self.page != super::Page::YouTube {
+        if self.page != super::Page::YouTube && !self.mini.active() {
             let prev = std::mem::replace(&mut self.page, super::Page::YouTube);
             self.back.push(prev);
             self.forward.clear();
         }
         self.yt.open_watch(&video.id, &self.backend);
         self.play_current();
-        if pip {
+        if pip && !self.mini.active() {
             self.actions.push(super::Action::Mini(true));
         }
     }
@@ -1412,6 +1417,13 @@ impl App {
         if self.jam.guest() {
             return jam::request(self, crate::jam::Cmd::Skip);
         }
+        if self.current_id().is_some_and(|id| self.is_youtube_playing(id)) {
+            let cur_id = self.current_id().map(str::to_owned);
+            if let Some(next_vid) = self.yt.next_video(cur_id.as_deref()) {
+                self.play_youtube_with_history(next_vid, false, true);
+            }
+            return;
+        }
         if !self.advance_skipping_hidden() {
             return;
         }
@@ -1451,6 +1463,17 @@ impl App {
     pub(super) fn prev(&mut self) {
         if self.jam.guest() {
             return jam::request(self, crate::jam::Cmd::Prev);
+        }
+        if self.current_id().is_some_and(|id| self.is_youtube_playing(id)) {
+            let is_live = self.current_id().is_some_and(|id| self.is_live_playing(id));
+            if !is_live && self.audio.status.position() > Duration::from_secs(3) {
+                self.seek_to(Duration::ZERO);
+                return;
+            }
+            if let Some(prev_vid) = self.yt.take_prev_video() {
+                self.play_youtube_with_history(prev_vid, false, false);
+            }
+            return;
         }
         if self.audio.status.position() > Duration::from_secs(3) {
             self.seek_to(Duration::ZERO);
