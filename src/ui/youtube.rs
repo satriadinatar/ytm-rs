@@ -122,6 +122,17 @@ pub(super) struct State {
     playlist_queue: Vec<YtVideo>,
     /// Timestamp (egui time) when link-copied badge should clear.
     copied_until: f64,
+    /// Subtitles / CC state for the active YouTube video.
+    captions_for: Option<String>,
+    captions_loading: bool,
+    caption_tracks: Vec<crate::youtube::YtCaptionTrack>,
+    /// Selected track key (`None`: Off).
+    caption_key: Option<String>,
+    /// Remembers whether the user wants CC on across videos and preferred language code.
+    cc_on: bool,
+    preferred_lang: Option<String>,
+    caption_cues: Vec<crate::youtube::YtCue>,
+    caption_cues_loading: bool,
 }
 
 impl Default for State {
@@ -160,6 +171,14 @@ impl Default for State {
             recent_watched: Vec::new(),
             playlist_queue: Vec::new(),
             copied_until: 0.0,
+            captions_for: None,
+            captions_loading: false,
+            caption_tracks: Vec::new(),
+            caption_key: None,
+            cc_on: false,
+            preferred_lang: None,
+            caption_cues: Vec::new(),
+            caption_cues_loading: false,
         }
     }
 }
@@ -201,6 +220,94 @@ impl State {
             self.desc_expanded = false;
             backend.request(Req::YouTubeWatch { video_id: video_id.to_owned() });
         }
+        if self.captions_for.as_deref() != Some(video_id) {
+            self.captions_for = Some(video_id.to_owned());
+            self.captions_loading = true;
+            self.caption_tracks.clear();
+            self.caption_key = None;
+            self.caption_cues.clear();
+            self.caption_cues_loading = false;
+            backend.request(Req::YouTubeCaptions { video_id: video_id.to_owned() });
+        }
+    }
+
+    pub(super) fn on_captions(&mut self, video_id: String, tracks: Vec<crate::youtube::YtCaptionTrack>, backend: &Backend) {
+        if self.captions_for.as_deref() != Some(video_id.as_str()) {
+            return;
+        }
+        self.captions_loading = false;
+        self.caption_tracks = tracks;
+        if self.cc_on && let Some(track) = self.pick_default_caption() {
+            let key = track.key();
+            let url = track.base_url.clone();
+            self.caption_key = Some(key.clone());
+            self.caption_cues.clear();
+            self.caption_cues_loading = true;
+            backend.request(Req::YouTubeCaptionCues { video_id, key, url });
+        }
+    }
+
+    pub(super) fn on_caption_cues(&mut self, video_id: String, key: String, cues: Vec<crate::youtube::YtCue>, failed: bool) {
+        if self.captions_for.as_deref() != Some(video_id.as_str()) || self.caption_key.as_deref() != Some(key.as_str()) {
+            return;
+        }
+        self.caption_cues_loading = false;
+        if !failed {
+            self.caption_cues = cues;
+        }
+    }
+
+    fn pick_default_caption(&self) -> Option<&crate::youtube::YtCaptionTrack> {
+        if let Some(pref) = self.preferred_lang.as_deref()
+            && let Some(t) = self.caption_tracks.iter().find(|t| t.code == pref)
+        {
+            return Some(t);
+        }
+        self.caption_tracks
+            .iter()
+            .find(|t| !t.is_auto && (t.code.starts_with("id") || t.code.starts_with("en")))
+            .or_else(|| self.caption_tracks.first())
+    }
+
+    fn select_caption(&mut self, video_id: &str, key: Option<String>, backend: &Backend) {
+        match key {
+            None => {
+                self.cc_on = false;
+                self.caption_key = None;
+                self.caption_cues.clear();
+                self.caption_cues_loading = false;
+            }
+            Some(k) => {
+                if let Some(t) = self.caption_tracks.iter().find(|t| t.key() == k) {
+                    let url = t.base_url.clone();
+                    self.preferred_lang = Some(t.code.clone());
+                    self.cc_on = true;
+                    self.caption_key = Some(k.clone());
+                    self.caption_cues.clear();
+                    self.caption_cues_loading = true;
+                    backend.request(Req::YouTubeCaptionCues { video_id: video_id.to_owned(), key: k, url });
+                }
+            }
+        }
+    }
+
+    pub(super) fn toggle_captions(&mut self, video_id: &str, backend: &Backend) {
+        if self.caption_key.is_some() {
+            self.select_caption(video_id, None, backend);
+        } else if let Some(key) = self.pick_default_caption().map(|t| t.key()) {
+            self.select_caption(video_id, Some(key), backend);
+        }
+    }
+
+    pub(super) fn captions_active(&self) -> bool {
+        self.caption_key.is_some()
+    }
+
+    pub(super) fn active_subtitle(&self, video_id: &str, pos_ms: u64) -> Option<&str> {
+        if self.captions_for.as_deref() != Some(video_id) || self.caption_key.is_none() {
+            return None;
+        }
+        crate::youtube::active_cue(&self.caption_cues, pos_ms)
     }
 
     pub(super) fn open_channel(&mut self, channel_id: &str, backend: &Backend) {
@@ -1244,12 +1351,13 @@ fn handle_watch_shortcuts(app: &mut App, ui: &mut Ui, track: &crate::model::Trac
     }
     let total = app.audio.status.duration().map(|d| d.as_secs_f32()).or(track.duration.map(|d| d as f32)).unwrap_or(0.0);
     let pos = app.audio.status.position_smooth().as_secs_f32();
-    let (toggle, mute, theater, pip, fs, seek_delta, seek_pct) = ui.input(|i| {
+    let (toggle, mute, captions, theater, pip, fs, seek_delta, seek_pct) = ui.input(|i| {
         if i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command {
-            return (false, false, false, false, false, 0.0f32, None);
+            return (false, false, false, false, false, false, 0.0f32, None);
         }
         let toggle = i.key_pressed(egui::Key::K);
         let mute = i.key_pressed(egui::Key::M);
+        let captions = i.key_pressed(egui::Key::C);
         let theater = i.key_pressed(egui::Key::T);
         let pip = i.key_pressed(egui::Key::I);
         let fs = i.key_pressed(egui::Key::F);
@@ -1275,13 +1383,16 @@ fn handle_watch_shortcuts(app: &mut App, ui: &mut Ui, track: &crate::model::Trac
                 pct = Some(d);
             }
         }
-        (toggle, mute, theater, pip, fs, delta, pct)
+        (toggle, mute, captions, theater, pip, fs, delta, pct)
     });
     if toggle {
         app.toggle();
     }
     if mute {
         super::mini::toggle_mute(app, ui);
+    }
+    if captions && !is_live {
+        app.yt.toggle_captions(&track.id, &app.backend);
     }
     if theater {
         app.yt.theater = !app.yt.theater;
@@ -1365,6 +1476,13 @@ fn watch_player_stage(app: &mut App, ui: &mut Ui, track: &crate::model::Track, w
     let bar_h = 54.0;
     let bar_rect = Rect::from_min_max(pos2(stage.left(), stage.bottom() - bar_h), stage.max);
     let over_bar = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| bar_rect.contains(p));
+
+    // Paint active subtitles above the control bar when visible.
+    if !is_live {
+        let pos_ms = app.audio.status.position_smooth().as_millis() as u64;
+        let lift = 18.0 + (bar_h + 6.0) * reveal;
+        paint_subtitles(app, ui, stage, &track.id, pos_ms, lift);
+    }
 
     if !stream_failed {
         if resp.double_clicked() && !over_bar {
@@ -1467,6 +1585,17 @@ fn watch_player_stage(app: &mut App, ui: &mut Ui, track: &crate::model::Track, w
                 let t_label = if app.yt.theater { "▣" } else { "▢" };
                 if overlay_pill_btn(ui, t_label, crate::tr!("yt-theater")).clicked() {
                     app.yt.theater = !app.yt.theater;
+                }
+                // Subtitles / CC picker (VOD only).
+                if !is_live {
+                    let cc_active = app.yt.caption_key.is_some();
+                    let cc_label = if cc_active { "CC ✓" } else { "CC" };
+                    let cc_resp = overlay_pill_btn(
+                        ui,
+                        cc_label,
+                        &crate::tr!("player-with-shortcut", action = crate::tr!("yt-subtitles"), key = "C"),
+                    );
+                    captions_popup(app, &cc_resp, &track.id);
                 }
                 // Quality picker menu (shows 60fps indicator when enabled in full window).
                 let playing_h = app.video.as_ref().and_then(|(_, p)| p.as_ref()).map(|p| p.height()).unwrap_or(app.video_quality);
@@ -2158,4 +2287,57 @@ pub(super) fn live_pill(painter: &egui::Painter, left_center: egui::Pos2) {
     painter.rect_filled(badge, 5.0, Color32::from_rgb(0xE0, 0x24, 0x24));
     painter.circle_filled(pos2(badge.left() + 10.0, badge.center().y), 3.0, Color32::WHITE);
     painter.text(pos2(badge.left() + 17.0, badge.center().y), Align2::LEFT_CENTER, "LIVE", theme::semibold(10.0), Color32::WHITE);
+}
+
+/// Draw crisp YouTube-style closed captions centered near the bottom of `stage`, lifted
+/// `bottom_offset` logical pixels above its bottom edge. Reused by Watch page, fullscreen,
+/// and Mini PiP.
+pub(super) fn paint_subtitles(app: &App, ui: &Ui, stage: Rect, video_id: &str, pos_ms: u64, bottom_offset: f32) {
+    let Some(text) = app.yt.active_subtitle(video_id, pos_ms) else { return };
+    let font_size = (stage.width() * 0.028).clamp(12.0, 28.0);
+    let max_w = (stage.width() * 0.86).max(120.0);
+    let galley = widgets::galley(ui, text, theme::semibold(font_size), Color32::WHITE, max_w);
+    let pad_x = (font_size * 0.55).round();
+    let pad_y = (font_size * 0.25).round();
+    let box_size = vec2(galley.size().x + pad_x * 2.0, galley.size().y + pad_y * 2.0);
+    let center = pos2(stage.center().x, (stage.bottom() - bottom_offset - box_size.y / 2.0).max(stage.top() + box_size.y / 2.0 + 8.0));
+    let bg = Rect::from_center_size(center, box_size);
+    ui.painter().rect_filled(bg, 6.0, Color32::from_black_alpha(195));
+    ui.painter().galley(bg.center() - galley.size() / 2.0, galley, Color32::WHITE);
+}
+
+/// Subtitles / CC track picker popup anchored to `anchor`. Reused by Watch page and fullscreen.
+pub(super) fn captions_popup(app: &mut App, anchor: &egui::Response, video_id: &str) {
+    let mut pick_cc: Option<Option<String>> = None;
+    let tracks_snap = app.yt.caption_tracks.clone();
+    let active_key = app.yt.caption_key.clone();
+    let loading_cc = app.yt.captions_loading || app.yt.caption_cues_loading;
+    widgets::menu_popup(anchor).align(egui::RectAlign::TOP_END).show(|ui| {
+        widgets::menu_body(ui, 210.0);
+        if super::pages::option_row(ui, crate::tr!("yt-subtitles-off"), active_key.is_none()).clicked() {
+            pick_cc = Some(None);
+            ui.close();
+        }
+        if loading_cc && tracks_snap.is_empty() {
+            ui.label(RichText::new(crate::tr!("yt-subtitles-loading")).font(theme::regular(12.0)).color(theme::text_dim()));
+        } else if tracks_snap.is_empty() {
+            ui.label(RichText::new(crate::tr!("yt-subtitles-none")).font(theme::regular(12.0)).color(theme::text_faint()));
+        } else {
+            for t in &tracks_snap {
+                let k = t.key();
+                let lbl = if t.is_auto && !t.name.to_ascii_lowercase().contains("auto") {
+                    crate::tr!("yt-subtitles-auto", name = t.name.as_str()).to_owned()
+                } else {
+                    t.name.clone()
+                };
+                if super::pages::option_row(ui, &lbl, active_key.as_deref() == Some(k.as_str())).clicked() {
+                    pick_cc = Some(Some(k));
+                    ui.close();
+                }
+            }
+        }
+    });
+    if let Some(choice) = pick_cc {
+        app.yt.select_caption(video_id, choice, &app.backend);
+    }
 }

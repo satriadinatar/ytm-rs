@@ -348,6 +348,12 @@ impl App {
                     self.toast(msg);
                 }
             }
+            Resp::YouTubeCaptions { video_id, tracks } => {
+                self.yt.on_captions(video_id, tracks, &self.backend);
+            }
+            Resp::YouTubeCaptionCues { video_id, key, cues, failed } => {
+                self.yt.on_caption_cues(video_id, key, cues, failed);
+            }
             Resp::Canvas { video_id, clip } => {
                 if let Some(c) = self.cover_clip.as_mut().filter(|c| c.id == video_id) {
                     c.player = clip.clone().map(|url| crate::video::Loop::start(url, self.backend.http(), c.px));

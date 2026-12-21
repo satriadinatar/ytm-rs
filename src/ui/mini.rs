@@ -3889,6 +3889,9 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
 
     if is_live {
         super::youtube::live_pill(ui.painter(), pos2(r.left() + 10.0, r.top() + 20.0));
+    } else if let Some(t) = &video {
+        let pos_ms = app.audio.status.position_smooth().as_millis() as u64;
+        super::youtube::paint_subtitles(app, ui, r, &t.id, pos_ms, 12.0);
     }
 
     let pip_opacity_center = cfg!(windows).then(|| {

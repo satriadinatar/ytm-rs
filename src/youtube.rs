@@ -379,6 +379,203 @@ pub async fn search_page(
     Ok(parse_search_page(&resp))
 }
 
+/// Fetch the watch page's available caption/subtitle tracks from the player endpoint.
+pub async fn caption_tracks(http: &reqwest::Client, video_id: &str, visitor_data: &str) -> anyhow::Result<Vec<YtCaptionTrack>> {
+    let resp = crate::innertube::player(http, video_id, visitor_data).await?;
+    Ok(parse_caption_tracks(&resp))
+}
+
+/// Download and parse a YouTube subtitle track (prefers `fmt=json3`, falls back to XML).
+pub async fn caption_cues(http: &reqwest::Client, base_url: &str) -> anyhow::Result<Vec<YtCue>> {
+    let mut url = reqwest::Url::parse(base_url)?;
+    let has_fmt = url.query_pairs().any(|(k, _)| k == "fmt");
+    if !has_fmt {
+        url.query_pairs_mut().append_pair("fmt", "json3");
+    }
+    let text = http
+        .get(url)
+        .header("User-Agent", crate::innertube::UA)
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') {
+        Ok(parse_caption_json3(trimmed))
+    } else if trimmed.starts_with('<') {
+        Ok(parse_caption_xml(trimmed))
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// Binary-search the active subtitle text for playback position `pos_ms`.
+pub fn active_cue(cues: &[YtCue], pos_ms: u64) -> Option<&str> {
+    if cues.is_empty() {
+        return None;
+    }
+    let idx = cues.partition_point(|c| c.start_ms <= pos_ms);
+    if idx == 0 {
+        return None;
+    }
+    // Check the latest cue that started at or before `pos_ms` (and a couple before in case
+    // of slightly overlapping auto-captions).
+    for i in (idx.saturating_sub(3)..idx).rev() {
+        let c = &cues[i];
+        if pos_ms >= c.start_ms && pos_ms < c.end_ms && !c.text.is_empty() {
+            return Some(&c.text);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YtCaptionTrack {
+    pub code: String,
+    pub name: String,
+    pub base_url: String,
+    pub is_auto: bool,
+}
+
+impl YtCaptionTrack {
+    pub fn key(&self) -> String {
+        if self.is_auto {
+            format!("{}:asr", self.code)
+        } else {
+            self.code.clone()
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YtCue {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+fn parse_caption_tracks(resp: &Value) -> Vec<YtCaptionTrack> {
+    let Some(arr) = resp["captions"]["playerCaptionsTracklistRenderer"]["captionTracks"].as_array() else {
+        return Vec::new();
+    };
+    let mut tracks: Vec<YtCaptionTrack> = arr
+        .iter()
+        .filter_map(|t| {
+            let base_url = t["baseUrl"].as_str()?.trim();
+            let code = t["languageCode"].as_str()?.trim();
+            if base_url.is_empty() || code.is_empty() {
+                return None;
+            }
+            let name = read_text(&t["name"]).unwrap_or_else(|| code.to_owned());
+            let is_auto = t["kind"].as_str() == Some("asr");
+            Some(YtCaptionTrack {
+                code: code.to_owned(),
+                name,
+                base_url: normalize_thumb_url(base_url),
+                is_auto,
+            })
+        })
+        .collect();
+    // Put human-authored captions before auto-generated (`asr`) ones.
+    tracks.sort_by_key(|t| (t.is_auto, t.name.to_ascii_lowercase()));
+    tracks
+}
+
+fn parse_caption_json3(raw: &str) -> Vec<YtCue> {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(events) = v["events"].as_array() else {
+        return Vec::new();
+    };
+    let mut cues: Vec<YtCue> = Vec::new();
+    for ev in events {
+        let Some(segs) = ev["segs"].as_array() else { continue };
+        let Some(start_ms) = ev["tStartMs"].as_u64() else { continue };
+        let dur_ms = ev["dDurationMs"].as_u64().unwrap_or(2500);
+        let mut text = String::new();
+        for seg in segs {
+            if let Some(s) = seg["utf8"].as_str() {
+                text.push_str(s);
+            }
+        }
+        let cleaned = clean_caption_text(&text);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let end_ms = start_ms.saturating_add(dur_ms.max(400));
+        cues.push(YtCue { start_ms, end_ms, text: cleaned });
+    }
+    clamp_overlapping_cues(&mut cues);
+    cues
+}
+
+fn parse_caption_xml(raw: &str) -> Vec<YtCue> {
+    let Ok(doc) = roxmltree::Document::parse(raw) else {
+        return Vec::new();
+    };
+    let mut cues: Vec<YtCue> = Vec::new();
+    for node in doc.descendants().filter(|n| n.is_element() && matches!(n.tag_name().name(), "text" | "p")) {
+        let (start_ms, dur_ms) = if node.tag_name().name() == "p" {
+            let s = node.attribute("t").and_then(|v| v.parse::<u64>().ok());
+            let d = node.attribute("d").and_then(|v| v.parse::<u64>().ok()).unwrap_or(2500);
+            (s, d)
+        } else {
+            let s = node.attribute("start").and_then(|v| v.parse::<f64>().ok()).map(|f| (f * 1000.0).round() as u64);
+            let d = node.attribute("dur").and_then(|v| v.parse::<f64>().ok()).map(|f| (f * 1000.0).round() as u64).unwrap_or(2500);
+            (s, d)
+        };
+        let Some(start_ms) = start_ms else { continue };
+        let mut raw_text = String::new();
+        for child in node.descendants().filter(|n| n.is_text()) {
+            if let Some(t) = child.text() {
+                raw_text.push_str(t);
+            }
+        }
+        let cleaned = clean_caption_text(&decode_xml_entities(&raw_text));
+        if cleaned.is_empty() {
+            continue;
+        }
+        let end_ms = start_ms.saturating_add(dur_ms.max(400));
+        cues.push(YtCue { start_ms, end_ms, text: cleaned });
+    }
+    clamp_overlapping_cues(&mut cues);
+    cues
+}
+
+fn clamp_overlapping_cues(cues: &mut [YtCue]) {
+    cues.sort_by_key(|c| c.start_ms);
+    for i in 1..cues.len() {
+        let next_start = cues[i].start_ms;
+        let prev = &mut cues[i - 1];
+        if prev.end_ms > next_start && next_start > prev.start_ms {
+            prev.end_ms = next_start;
+        }
+    }
+}
+
+fn clean_caption_text(s: &str) -> String {
+    let mut out_lines = Vec::new();
+    for line in s.lines() {
+        let normalized: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !normalized.is_empty() {
+            out_lines.push(normalized);
+        }
+    }
+    out_lines.join("\n")
+}
+
+fn decode_xml_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+}
+
 /// Look up a single video or live stream by ID via the visionOS player endpoint.
 pub async fn lookup_video(http: &reqwest::Client, video_id: &str, visitor_data: &str) -> anyhow::Result<YtVideo> {
     let resp = crate::innertube::player(http, video_id, visitor_data).await?;
@@ -1527,5 +1724,49 @@ mod tests {
         assert_eq!(w.subscribed, Some(true));
         assert_eq!(w.related.len(), 1);
         assert_eq!(w.related_continuation.as_deref(), Some("rel_tok_2"));
+    }
+
+    #[test]
+    fn parses_caption_tracks_manual_before_asr() {
+        let resp = json!({
+            "captions": {
+                "playerCaptionsTracklistRenderer": {
+                    "captionTracks": [
+                        { "baseUrl": "https://www.youtube.com/api/timedtext?v=abc&lang=en&kind=asr", "name": { "simpleText": "English (auto-generated)" }, "languageCode": "en", "kind": "asr" },
+                        { "baseUrl": "https://www.youtube.com/api/timedtext?v=abc&lang=id", "name": { "simpleText": "Indonesian" }, "languageCode": "id" },
+                        { "baseUrl": "https://www.youtube.com/api/timedtext?v=abc&lang=en", "name": { "simpleText": "English" }, "languageCode": "en" }
+                    ]
+                }
+            }
+        });
+        let tracks = parse_caption_tracks(&resp);
+        assert_eq!(tracks.len(), 3);
+        assert!(!tracks[0].is_auto && tracks[0].code == "en");
+        assert!(!tracks[1].is_auto && tracks[1].code == "id");
+        assert!(tracks[2].is_auto && tracks[2].key() == "en:asr");
+    }
+
+    #[test]
+    fn parses_json3_and_xml_captions_and_looks_up_active_cue() {
+        let j = r#"{"events":[
+            {"tStartMs":1000,"dDurationMs":3000,"segs":[{"utf8":"Hello "},{"utf8":"world"}]},
+            {"tStartMs":2500,"dDurationMs":2000,"segs":[{"utf8":"Second line\n"}]},
+            {"tStartMs":5000,"dDurationMs":1000,"segs":[{"utf8":"   \n  "}]}
+        ]}"#;
+        let cues = parse_caption_json3(j);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].end_ms, 2500);
+        assert_eq!(active_cue(&cues, 500), None);
+        assert_eq!(active_cue(&cues, 1500), Some("Hello world"));
+        assert_eq!(active_cue(&cues, 2600), Some("Second line"));
+        assert_eq!(active_cue(&cues, 4600), None);
+
+        let xml = r#"<transcript><text start="1.2" dur="2.0">Rock &amp; Roll &#39;99</text><text start="2.2" dur="1.5">Next</text></transcript>"#;
+        let xc = parse_caption_xml(xml);
+        assert_eq!(xc.len(), 2);
+        assert_eq!(xc[0].start_ms, 1200);
+        assert_eq!(xc[0].end_ms, 2200);
+        assert_eq!(xc[0].text, "Rock & Roll '99");
+        assert_eq!(xc[1].text, "Next");
     }
 }

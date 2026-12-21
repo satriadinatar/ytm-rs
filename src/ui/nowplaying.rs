@@ -1791,9 +1791,17 @@ pub(super) fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &c
     ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
     let frame = video_frame(app, &ctx, track);
     let (w, h) = frame.as_ref().map_or((16.0, 9.0), |t| (t.size()[0] as f32, t.size()[1] as f32));
+    let is_live = app.is_live_playing(&track.id);
+    let is_yt = app.is_youtube_playing(&track.id);
     // Not while typing: into the command palette, say.
-    if !ctx.egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Z) && !i.modifiers.any()) {
-        set_video_fill(app, !app.video_fill);
+    if !ctx.egui_wants_keyboard_input() {
+        let (fill, cc) = ui.input(|i| (!i.modifiers.any() && i.key_pressed(egui::Key::Z), !i.modifiers.any() && i.key_pressed(egui::Key::C)));
+        if fill {
+            set_video_fill(app, !app.video_fill);
+        }
+        if cc && is_yt && !is_live {
+            app.yt.toggle_captions(&track.id, &app.backend);
+        }
     }
     // Filling: the picture inside its own bars, as large as covers the screen, its edges cut.
     let content = if app.video_fill { app.video_content.unwrap_or(Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))) } else { Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)) };
@@ -1840,6 +1848,10 @@ pub(super) fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &c
     // Full screen hides the pointer once it's still, but not on the controls kept up for it.
     if on_controls {
         super::pointer_hide::keep(&ctx);
+    }
+    if is_yt && !is_live {
+        let pos_ms = app.audio.status.position_smooth().as_millis() as u64;
+        super::youtube::paint_subtitles(app, ui, rect, &track.id, pos_ms, 28.0 + 84.0 * shown);
     }
     if shown <= 0.02 {
         return;
@@ -1910,6 +1922,25 @@ pub(super) fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &c
     // What it plays at: a video may not come as sharp as asked.
     let playing_at = app.video.as_ref().and_then(|(_, p)| p.as_ref()).map(crate::video::Player::height).filter(|&h| h > 0);
     quality_button(app, &mut right, playing_at);
+    if is_yt && !is_live {
+        right.add_space(6.0);
+        captions_button(app, &mut right, &track.id);
+    }
+}
+
+/// Subtitles / CC pill button for the fullscreen YouTube player, matching `quality_button`.
+fn captions_button(app: &mut App, ui: &mut Ui, video_id: &str) {
+    let label = if app.yt.captions_active() { "CC ✓" } else { "CC" };
+    let tip = crate::tr!("player-with-shortcut", action = crate::tr!("yt-subtitles"), key = "C");
+    let g = widgets::galley(ui, label, theme::semibold(13.0), Color32::WHITE, 80.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 26.0, 32.0), Sense::click());
+    let resp = named(resp, &tip).on_hover_text(&tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.12);
+    ui.painter().rect_filled(rect, theme::corner(16.0), theme::glass(0.10 + 0.08 * h));
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, Color32::WHITE);
+    widgets::focus_ring(ui, &resp, rect, 16.0);
+    super::youtube::captions_popup(app, &resp, video_id);
 }
 
 /// Full screen fills the screen with the video, or fits it whole. Looks for its bars afresh.

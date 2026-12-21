@@ -161,6 +161,10 @@ pub enum Req {
     YouTubePlaylist { playlist_id: String, continuation: Option<String>, append: bool },
     /// Resolve a pasted YouTube URL or video ID to play (and optionally pop straight into PiP).
     YouTubeOpen { video_id: String, pip: bool },
+    /// Fetch available caption/subtitle tracks for a YouTube video.
+    YouTubeCaptions { video_id: String },
+    /// Download and parse a specific YouTube subtitle track (`fmt=json3` / XML fallback).
+    YouTubeCaptionCues { video_id: String, key: String, url: String },
     /// Play a live YouTube HLS stream (muxed MPEG-TS audio + H.264 video).
     PlayLive { video_id: String, generation: u64, max_height: u32, allow_60fps: bool },
     /// A song's music video, for Now playing's Song/Video switch.
@@ -255,7 +259,7 @@ impl Req {
             Req::PlayCollection { .. } => crate::tr!("settings-playback"),
             Req::Play { .. } | Req::PlayLive { .. } => crate::tr!("settings-playback"),
             Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } => crate::tr!("settings-playback"),
-            Req::VideoStream { .. } | Req::MusicVideo(_) | Req::YouTubeOpen { .. } | Req::YouTubeWatch { .. } | Req::YouTubeRelatedMore { .. } => crate::tr!("ui-video"),
+            Req::VideoStream { .. } | Req::MusicVideo(_) | Req::YouTubeOpen { .. } | Req::YouTubeWatch { .. } | Req::YouTubeRelatedMore { .. } | Req::YouTubeCaptions { .. } | Req::YouTubeCaptionCues { .. } => crate::tr!("ui-video"),
             Req::YouTubeSearch { .. } | Req::YouTubeFeed { .. } | Req::YouTubeChannel { .. } | Req::YouTubePlaylist { .. } => crate::tr!("nav-youtube"),
             Req::Canvas(_) => crate::tr!("settings-animated-covers"),
             Req::Like { .. } | Req::LikeMany { .. } | Req::UnlikeBoth { .. } => crate::tr!("ui-like"),
@@ -285,7 +289,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Suggestions { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::Lyrics { .. } | Req::Segments { .. } | Req::Heatmap { .. } | Req::HookPreview { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::SongAlbum(_) | Req::YouTubeWatch { .. } | Req::YouTubeRelatedMore { .. })
+        matches!(self, Req::Suggest { .. } | Req::Suggestions { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::Lyrics { .. } | Req::Segments { .. } | Req::Heatmap { .. } | Req::HookPreview { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::SongAlbum(_) | Req::YouTubeWatch { .. } | Req::YouTubeRelatedMore { .. } | Req::YouTubeCaptions { .. } | Req::YouTubeCaptionCues { .. })
     }
 }
 
@@ -644,6 +648,8 @@ pub enum Resp {
     YouTubeChannel { channel_id: String, params: Option<String>, append: bool, page: Option<crate::youtube::YtChannelPage>, failed: bool },
     YouTubePlaylist { playlist_id: String, append: bool, page: Option<crate::youtube::YtPlaylistPage>, failed: bool },
     YouTubeOpen { video: Option<crate::youtube::YtVideo>, pip: bool, error: Option<String> },
+    YouTubeCaptions { video_id: String, tracks: Vec<crate::youtube::YtCaptionTrack> },
+    YouTubeCaptionCues { video_id: String, key: String, cues: Vec<crate::youtube::YtCue>, failed: bool },
     /// A live stream's audio is running and its video hub is ready to attach a `video::Player`.
     LiveReady { video_id: String, generation: u64 },
     /// `clip`: the HLS playlist of the song's animated cover; `None`: it has none.
@@ -2287,6 +2293,26 @@ impl Backend {
                         Err(e) => {
                             log::warn!("youtube open {video_id}: {e:#}");
                             Resp::YouTubeOpen { video: None, pip, error: Some(format!("{e:#}")) }
+                        }
+                    }
+                }
+                Req::YouTubeCaptions { video_id } => {
+                    let visitor = api.visitor_data(false).await.unwrap_or_default();
+                    let tracks = match crate::youtube::caption_tracks(&self.http(), &video_id, &visitor).await {
+                        Ok(t) => t,
+                        Err(e) => {
+                            log::warn!("youtube captions {video_id}: {e:#}");
+                            Vec::new()
+                        }
+                    };
+                    Resp::YouTubeCaptions { video_id, tracks }
+                }
+                Req::YouTubeCaptionCues { video_id, key, url } => {
+                    match crate::youtube::caption_cues(&self.http(), &url).await {
+                        Ok(cues) => Resp::YouTubeCaptionCues { video_id, key, cues, failed: false },
+                        Err(e) => {
+                            log::warn!("youtube caption cues {video_id} ({key}): {e:#}");
+                            Resp::YouTubeCaptionCues { video_id, key, cues: Vec::new(), failed: true }
                         }
                     }
                 }
