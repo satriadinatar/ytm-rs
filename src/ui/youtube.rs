@@ -1595,7 +1595,7 @@ fn watch_player_stage(app: &mut App, ui: &mut Ui, track: &crate::model::Track, w
                         cc_label,
                         &crate::tr!("player-with-shortcut", action = crate::tr!("yt-subtitles"), key = "C"),
                     );
-                    captions_popup(app, &cc_resp, &track.id);
+                    captions_popup(app, &cc_resp, &track.id, egui::RectAlign::TOP_END, 280.0);
                 }
                 // Quality picker menu (shows 60fps indicator when enabled in full window).
                 let playing_h = app.video.as_ref().and_then(|(_, p)| p.as_ref()).map(|p| p.height()).unwrap_or(app.video_quality);
@@ -2306,13 +2306,13 @@ pub(super) fn paint_subtitles(app: &App, ui: &Ui, stage: Rect, video_id: &str, p
     ui.painter().galley(bg.center() - galley.size() / 2.0, galley, Color32::WHITE);
 }
 
-/// Subtitles / CC track picker popup anchored to `anchor`. Reused by Watch page and fullscreen.
-pub(super) fn captions_popup(app: &mut App, anchor: &egui::Response, video_id: &str) {
+/// Subtitles / CC track picker popup anchored to `anchor`. Reused by Watch page, fullscreen, and Mini PiP.
+pub(super) fn captions_popup(app: &mut App, anchor: &egui::Response, video_id: &str, align: egui::RectAlign, max_height: f32) {
     let mut pick_cc: Option<Option<String>> = None;
     let tracks_snap = app.yt.caption_tracks.clone();
     let active_key = app.yt.caption_key.clone();
     let loading_cc = app.yt.captions_loading || app.yt.caption_cues_loading;
-    widgets::menu_popup(anchor).align(egui::RectAlign::TOP_END).show(|ui| {
+    widgets::menu_popup(anchor).align(align).show(|ui| {
         widgets::menu_body(ui, 210.0);
         if super::pages::option_row(ui, crate::tr!("yt-subtitles-off"), active_key.is_none()).clicked() {
             pick_cc = Some(None);
@@ -2323,18 +2323,24 @@ pub(super) fn captions_popup(app: &mut App, anchor: &egui::Response, video_id: &
         } else if tracks_snap.is_empty() {
             ui.label(RichText::new(crate::tr!("yt-subtitles-none")).font(theme::regular(12.0)).color(theme::text_faint()));
         } else {
-            for t in &tracks_snap {
-                let k = t.key();
-                let lbl = if t.is_auto && !t.name.to_ascii_lowercase().contains("auto") {
-                    crate::tr!("yt-subtitles-auto", name = t.name.as_str()).to_owned()
-                } else {
-                    t.name.clone()
-                };
-                if super::pages::option_row(ui, &lbl, active_key.as_deref() == Some(k.as_str())).clicked() {
-                    pick_cc = Some(Some(k));
-                    ui.close();
-                }
-            }
+            egui::ScrollArea::vertical()
+                .id_salt("yt-captions-list")
+                .max_height(max_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for t in &tracks_snap {
+                        let k = t.key();
+                        let lbl = if t.is_auto && !t.name.to_ascii_lowercase().contains("auto") {
+                            crate::tr!("yt-subtitles-auto", name = t.name.as_str()).to_owned()
+                        } else {
+                            t.name.clone()
+                        };
+                        if super::pages::option_row(ui, &lbl, active_key.as_deref() == Some(k.as_str())).clicked() {
+                            pick_cc = Some(Some(k));
+                            ui.close();
+                        }
+                    }
+                });
         }
     });
     if let Some(choice) = pick_cc {

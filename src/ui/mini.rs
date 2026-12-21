@@ -3870,6 +3870,14 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
     let track = app.current().cloned();
     let is_live = track.as_ref().is_some_and(|t| app.is_live_playing(&t.id));
     let video = app.shown_video().cloned();
+    let is_yt_vod = !is_live && video.as_ref().is_some_and(|v| app.is_youtube_playing(&v.id));
+    if is_yt_vod
+        && !ctx.egui_wants_keyboard_input()
+        && ui.input(|i| !i.modifiers.any() && i.key_pressed(egui::Key::C))
+        && let Some(v) = &video
+    {
+        app.yt.toggle_captions(&v.id, &app.backend);
+    }
     let frame = video.as_ref().and_then(|t| super::nowplaying::video_frame(app, &ctx, t));
     // The window takes its shape (see `keep_shape`); a song without a video leaves it be.
     app.mini.video_shape = frame.as_ref().map(|tex| tex.size_vec2()).filter(|s| s.x > 0.0 && s.y > 0.0).map(|s| s.x / s.y);
@@ -3907,11 +3915,11 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
     }
 
     // The controls, while pointed at (or one has the keyboard).
-    let keys = ["prev", "play", "next", "pin", "full", "close", "opacity"];
+    let keys = ["prev", "play", "next", "pin", "full", "close", "opacity", "cc"];
     let btn_id = |key: &str| egui::Id::unique(("pip-btn", key));
     let focused = ctx.memory(|m| m.focused()).is_some_and(|f| keys.iter().any(|k| btn_id(k) == f));
     let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
-    let reveal = theme::anim_bool(&ctx, "pip-controls", over || focused, 0.15);
+    let reveal = theme::anim_bool(&ctx, "pip-controls", over || focused || egui::Popup::is_any_open(&ctx), 0.15);
     if reveal <= 0.0 {
         return;
     }
@@ -3993,6 +4001,20 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
         if live(&resp) {
             app.mini.toggle_strip_transparent();
         }
+        x -= 36.0;
+    }
+    if is_yt_vod
+        && let Some(v) = &video
+    {
+        let cc_active = app.yt.captions_active();
+        let tip = crate::tr!("player-with-shortcut", action = crate::tr!("yt-subtitles"), key = "C");
+        let c = pos2(x, r.top() + 22.0);
+        let resp = btn(ui, c, 32.0, "cc", &tip);
+        let col = if cc_active { app.accent_color().gamma_multiply(reveal) } else { white };
+        let g = widgets::galley(ui, "CC", theme::semibold(10.5), col, 28.0);
+        ui.painter().galley(c - g.size() / 2.0, g, col);
+        let max_h = (r.height() - 48.0).clamp(110.0, 240.0);
+        super::youtube::captions_popup(app, &resp, &v.id, egui::RectAlign::BOTTOM_END, max_h);
     }
 
     if is_live {

@@ -1940,7 +1940,7 @@ fn captions_button(app: &mut App, ui: &mut Ui, video_id: &str) {
     ui.painter().rect_filled(rect, theme::corner(16.0), theme::glass(0.10 + 0.08 * h));
     ui.painter().galley(rect.center() - g.size() / 2.0, g, Color32::WHITE);
     widgets::focus_ring(ui, &resp, rect, 16.0);
-    super::youtube::captions_popup(app, &resp, video_id);
+    super::youtube::captions_popup(app, &resp, video_id, egui::RectAlign::TOP_END, 280.0);
 }
 
 /// Full screen fills the screen with the video, or fits it whole. Looks for its bars afresh.
