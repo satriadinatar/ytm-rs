@@ -661,10 +661,13 @@ pub struct Mini {
     drawer_up: bool,
     /// Collapsible Up Next drawer open in Video PiP mode.
     pip_up_next: bool,
-    /// True when the Video PiP Up Next drawer opens above the video (video stays anchored).
-    pip_up_next_up: bool,
-    /// Height (points) of the Video PiP Up Next drawer.
+    /// Height (points) of the Video PiP Up Next drawer (persisted across restarts).
     pip_up_next_h: f32,
+    /// Unexpanded Video PiP geometry saved when the Up Next drawer opens, so collapsing or
+    /// switching back to the full window never leaks a lifted/expanded Y position.
+    pip_anchor_place: Option<Place>,
+    /// How many points Video PiP was shifted upward to fit the drawer above the taskbar.
+    pip_lift: f32,
     /// Height (points) of the strip's drawer, updated when the user resizes it vertically.
     strip_drawer_h: f32,
     /// Font size (points) used in the strip's lyrics drawer.
@@ -779,8 +782,13 @@ impl Mini {
             drawer: StripDrawer::None,
             drawer_up: false,
             pip_up_next: false,
-            pip_up_next_up: false,
-            pip_up_next_h: UP_NEXT_H,
+            pip_up_next_h: get("mini_pip_drawer_h")
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| !v.is_nan())
+                .unwrap_or(UP_NEXT_H)
+                .clamp(DRAWER_MIN_H, DRAWER_MAX_H),
+            pip_anchor_place: None,
+            pip_lift: 0.0,
             strip_drawer_h: get("mini_strip_drawer_h")
                 .and_then(|v| v.parse::<f32>().ok())
                 .filter(|v| !v.is_nan())
@@ -983,7 +991,6 @@ impl Mini {
             return;
         }
         let next = !self.pip_up_next;
-        self.pip_up_next = next;
         let outer = ctx.input(|i| i.viewport().outer_rect);
         let cur = ctx.content_rect().size();
         let area = self.work_area.or_else(|| (self.screens.work_area)().map(|a| {
@@ -991,33 +998,53 @@ impl Mini {
             Rect::from_min_max(a.min / ppp, a.max / ppp)
         }));
         if next {
-            self.pip_up_next_up = outer.zip(area).is_some_and(|(o, a)| strip_opens_up(o, self.pip_up_next_h, a));
+            // Snapshot the collapsed video geometry before growing or lifting.
+            if let Some(p) = Place::current(ctx).map(clamp_size) {
+                self.pip_anchor_place = Some(p);
+                self.video_place = Some(p);
+            }
+            self.pip_up_next = true;
             let target_h = (cur.y + self.pip_up_next_h).min(VIDEO_MAX.y + DRAWER_MAX_H);
+            let mut lift = 0.0;
             if let (Some(o), Some(a)) = (outer, area) {
-                if self.pip_up_next_up {
-                    let top = (o.min.y - self.pip_up_next_h).max(a.top());
-                    if (o.min.y - top).abs() > 0.5 {
-                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(o.min.x, top)));
-                    }
-                } else {
-                    let lift = lift_for(o, self.pip_up_next_h, a);
-                    if lift > 0.0 {
-                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(o.min - vec2(0.0, lift)));
-                    }
+                lift = lift_for(o, target_h - cur.y, a);
+                if lift > 0.0 {
+                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(o.min - vec2(0.0, lift)));
                 }
             }
+            self.pip_lift = lift;
+            // Video always stays on top; drawer extends underneath it.
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(VIDEO_MIN.x, VIDEO_MIN.y + DRAWER_MIN_H)));
             ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(vec2(VIDEO_MAX.x, VIDEO_MAX.y + DRAWER_MAX_H)));
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(cur.x, target_h)));
         } else {
-            let was_up = std::mem::take(&mut self.pip_up_next_up);
-            let video_h = (cur.y - self.pip_up_next_h).clamp(VIDEO_MIN.y, VIDEO_MAX.y);
+            self.pip_up_next = false;
+            let lift = std::mem::take(&mut self.pip_lift);
+            let anchor = self.pip_anchor_place.take();
+            let video_size = anchor.map_or_else(
+                || vec2(cur.x, (cur.y - self.pip_up_next_h).clamp(VIDEO_MIN.y, VIDEO_MAX.y)),
+                |a| vec2(a.w, a.h),
+            );
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(VIDEO_MIN));
             ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(VIDEO_MAX));
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(cur.x, video_h)));
-            if was_up && let Some(o) = outer {
-                let drop_y = (cur.y - video_h).max(0.0);
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(o.min.x, o.min.y + drop_y)));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(video_size));
+            if let Some(a) = anchor {
+                self.video_place = Some(a);
+                let ppp = ctx.pixels_per_point();
+                if let Some(o) = outer {
+                    // Preserve user drag while drawer was open, only undoing the taskbar lift.
+                    let anchor_y = a.y / ppp - lift;
+                    let dragged = (o.min.x - a.x / ppp).abs() > 2.0 || (o.min.y - anchor_y).abs() > 2.0;
+                    if dragged {
+                        let y = o.min.y + lift;
+                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(o.min.x, y)));
+                        self.video_place = Some(Place { x: (o.min.x * ppp).round(), y: (y * ppp).round(), ..a });
+                    } else {
+                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(a.x / ppp, a.y / ppp)));
+                    }
+                } else {
+                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(a.x / ppp, a.y / ppp)));
+                }
             }
         }
     }
@@ -1029,20 +1056,19 @@ impl Mini {
             return;
         }
         // Save the outgoing mode's collapsed place before flipping `VIDEO`.
-        if let Some(p) = Place::current(ctx) {
-            let mut clean = self.unlifted(ctx, clamp_size(p));
-            if video_active() && self.pip_up_next {
-                clean.h = (clean.h - self.pip_up_next_h).clamp(VIDEO_MIN.y, VIDEO_MAX.y);
-                if self.pip_up_next_up {
-                    clean.y += (self.pip_up_next_h * ctx.pixels_per_point()).round();
-                }
+        if video_active() && self.pip_up_next {
+            if let Some(anchor) = self.pip_anchor_place.take() {
+                self.video_place = Some(anchor);
             }
+        } else if let Some(p) = Place::current(ctx) {
+            let clean = self.unlifted(ctx, clamp_size(p));
             self.set_place(clean);
         }
         self.drawer = StripDrawer::None;
         self.drawer_up = false;
         self.pip_up_next = false;
-        self.pip_up_next_up = false;
+        self.pip_lift = 0.0;
+        self.pip_anchor_place = None;
         self.up_next_lift = None;
         self.search_focus = false;
         self.search_sel = None;
@@ -1154,6 +1180,7 @@ impl Mini {
         storage.set_string("mini_cover_opacity", self.cover_opacity.to_string());
         storage.set_string("mini_pill_opacity", self.pill_opacity.to_string());
         storage.set_string("mini_strip_drawer_h", self.strip_drawer_h.round().to_string());
+        storage.set_string("mini_pip_drawer_h", self.pip_up_next_h.round().to_string());
         storage.set_string("mini_strip_lyric_size", self.strip_lyric_size.round().to_string());
         storage.set_string("mini_strip_transparent", if self.strip_transparent { "1" } else { "0" }.into());
         storage.set_string("mini_strip_opacity", self.strip_opacity.round().to_string());
@@ -1335,8 +1362,7 @@ impl Mini {
         // The window's title follows (`App::sync_title`).
         let mut step = Step::Resize;
         self.card = false;
-        // Preserve the bottom-anchored strip position when leaving mini player with the
-        // drawer open above, so `resize()` saves the strip's own y instead of the drawer's top.
+        // Preserve the collapsed anchor when leaving mini player with the drawer open.
         if !to_mini
             && self.drawer_open()
             && self.drawer_up
@@ -1347,11 +1373,18 @@ impl Mini {
                 self.up_next_lift = Some((offset, outer.min));
             }
         }
+        if !to_mini && video_active() && self.pip_up_next {
+            if let Some(anchor) = self.pip_anchor_place.take() {
+                self.video_place = Some(anchor);
+            }
+            self.pip_lift = 0.0;
+        }
         // The strip opens without its drawer, at its usual height.
         self.drawer = StripDrawer::None;
         self.drawer_up = false;
         self.pip_up_next = false;
-        self.pip_up_next_up = false;
+        self.pip_anchor_place = None;
+        self.pip_lift = 0.0;
         self.search_focus = false;
         self.search_sel = None;
         #[cfg(windows)]
@@ -1620,7 +1653,7 @@ impl Mini {
             if self.drawer_open() && !pill_active() && !video_active() && p.h >= SIZE.y + DRAWER_MIN_H - 1.0 {
                 self.strip_drawer_h = (p.h - SIZE.y).clamp(DRAWER_MIN_H, DRAWER_MAX_H);
             }
-            if !(video_active() && self.pip_up_next) {
+            if self.switch.is_none() && !(video_active() && self.pip_up_next) {
                 let p = self.unlifted(ctx, clamp_size(p));
                 self.set_place(p);
             }
@@ -1819,9 +1852,19 @@ impl Mini {
             set_level(ctx, self.pinned);
             self.go(ctx, target, false, true)
         } else {
-            if let Some(p) = now_place {
+            // Only update `place` / `video_place` if we weren't leaving an expanded drawer
+            // (in which case `begin_switch` already restored the exact collapsed anchor).
+            if let Some(p) = now_place
+                && self.up_next_lift.is_none()
+                && !video_active()
+            {
                 let p = self.unlifted(ctx, clamp_size(p));
                 self.set_place(p);
+            } else if let Some(p) = now_place
+                && video_active()
+                && self.video_place.is_none()
+            {
+                self.set_place(clamp_size(p));
             }
             self.up_next_lift = None;
             set_level(ctx, false);
@@ -3976,14 +4019,8 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
     let ctx = ui.ctx().clone();
     let full = ctx.content_rect();
     let drawer_showing = app.mini.pip_up_next && full.height() > VIDEO_MIN.y + 40.0;
-    let (r, drawer_area) = if drawer_showing && app.mini.pip_up_next_up {
-        let dh = (full.height() - VIDEO_MIN.y).min(app.mini.pip_up_next_h);
-        let split = full.top() + dh;
-        (
-            Rect::from_min_max(pos2(full.left(), split), full.max),
-            Some(Rect::from_min_max(full.min, pos2(full.right(), split))),
-        )
-    } else if drawer_showing {
+    // Video Now Playing ALWAYS stays at the top; Up Next drawer always sits underneath it.
+    let (r, drawer_area) = if drawer_showing {
         let dh = (full.height() - VIDEO_MIN.y).min(app.mini.pip_up_next_h);
         let split = full.bottom() - dh;
         (
@@ -3993,22 +4030,36 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
     } else {
         (full, None)
     };
-    if titlebar::drag_strip(ui, r, "pip").double_clicked() {
-        app.actions.push(Action::Mini(false));
-    }
-    ui.painter().rect_filled(full, 0.0, Color32::BLACK);
-    if let Some(area) = drawer_area {
-        ui.painter().rect_filled(area, 0.0, theme::panel(0.95));
-        let sep_y = if app.mini.pip_up_next_up { area.bottom() } else { area.top() };
-        ui.painter().line_segment([pos2(area.left(), sep_y), pos2(area.right(), sep_y)], egui::Stroke::new(1.0, theme::glass(0.14)));
-        pip_up_next_list(app, ui, area);
-    }
-
     let track = app.current().cloned();
     let is_live = track.as_ref().is_some_and(|t| app.is_live_playing(&t.id));
     let is_yt = track.as_ref().is_some_and(|t| app.is_youtube_playing(&t.id));
     let video = app.shown_video().cloned();
     let is_yt_vod = !is_live && video.as_ref().is_some_and(|v| app.is_youtube_playing(&v.id));
+
+    if titlebar::drag_strip(ui, r, "pip").double_clicked() {
+        let total = song_length(app, track.as_ref());
+        let ptr_x = ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())).map(|p| p.x);
+        if !is_live && total > 0.0 && let Some(px) = ptr_x {
+            let third = r.width() / 3.0;
+            if px < r.left() + third {
+                let pos = app.audio.status.position_smooth().as_secs_f32();
+                app.actions.push(Action::Seek((pos - 10.0).max(0.0)));
+            } else if px > r.right() - third {
+                let pos = app.audio.status.position_smooth().as_secs_f32();
+                app.actions.push(Action::Seek((pos + 10.0).min(total)));
+            } else {
+                app.actions.push(Action::Mini(false));
+            }
+        } else {
+            app.actions.push(Action::Mini(false));
+        }
+    }
+    ui.painter().rect_filled(full, 0.0, Color32::BLACK);
+    if let Some(area) = drawer_area {
+        ui.painter().rect_filled(area, 0.0, theme::panel(0.95));
+        ui.painter().line_segment([pos2(area.left(), area.top()), pos2(area.right(), area.top())], egui::Stroke::new(1.0, theme::glass(0.14)));
+        pip_up_next_list(app, ui, area);
+    }
     if !ctx.egui_wants_keyboard_input() {
         let (cc, q, esc) = ui.input(|i| {
             let no_mod = !i.modifiers.any();
@@ -4065,7 +4116,7 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
     }
 
     // The controls, while pointed at (or one has the keyboard).
-    let keys = ["prev", "play", "next", "pin", "full", "close", "opacity", "audio", "queue", "cc"];
+    let keys = ["prev", "play", "next", "pin", "full", "close", "opacity", "audio", "queue", "cc", "like", "dislike", "gear"];
     let btn_id = |key: &str| egui::Id::unique(("pip-btn", key));
     let focused = ctx.memory(|m| m.focused()).is_some_and(|f| keys.iter().any(|k| btn_id(k) == f));
     let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
@@ -4210,6 +4261,61 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
         }
     }
 
+    // Bottom-right quick actions (Like / Dislike / Quality & Speed gear) above the seek bar.
+    if r.width() >= 240.0 && let Some(t) = &track {
+        let by = r.bottom() - 22.0;
+        let mut bx = r.right() - 20.0;
+        let gear_c = pos2(bx, by);
+        let gear_resp = btn(ui, gear_c, 28.0, "gear", crate::tr!("settings-video-quality"));
+        icon_at(ui, gear_c, icon::SETTINGS, 14.0, white);
+        widgets::menu_popup(&gear_resp).align(egui::RectAlign::TOP_END).show(|ui| {
+            widgets::menu_body(ui, 150.0);
+            for &q in [720u32, 480, 360].iter() {
+                let lbl = format!("{q}p");
+                if super::pages::option_row(ui, &lbl, app.video_quality.min(720) == q).clicked() {
+                    super::nowplaying::set_video_quality(app, q);
+                    ui.close();
+                }
+            }
+            if !is_live {
+                ui.separator();
+                let cur_speed = if app.tempo_on { app.speed } else { 1.0 };
+                for &sp in [0.5f32, 0.75, 1.0, 1.25, 1.5, 2.0].iter() {
+                    let lbl = if (sp - 1.0).abs() < 0.01 { "1x".to_owned() } else { format!("{sp}x") };
+                    if super::pages::option_row(ui, &lbl, (cur_speed - sp).abs() < 0.01).clicked() {
+                        app.speed = sp;
+                        app.tempo_on = (sp - 1.0).abs() >= 0.01;
+                        ui.close();
+                    }
+                }
+            }
+        });
+        bx -= 30.0;
+
+        let disliked = app.ratings.get(&t.id) == Some(crate::ytm::SongRating::Dislike);
+        let d_c = pos2(bx, by);
+        let d_resp = btn(ui, d_c, 28.0, "dislike", crate::tr!("ui-dislike-song"));
+        let d_col = if disliked { app.accent_color().gamma_multiply(reveal) } else { white };
+        icon_at(ui, d_c, icon::THUMBS_DOWN, 13.5, d_col);
+        if live(&d_resp) {
+            if disliked {
+                app.actions.push(Action::RemoveDislike(t.id.clone()));
+            } else {
+                app.actions.push(Action::Dislike(t.clone()));
+            }
+        }
+        bx -= 30.0;
+
+        let liked = app.heard_liked();
+        let l_c = pos2(bx, by);
+        let l_resp = btn(ui, l_c, 28.0, "like", crate::tr!("ui-like"));
+        let l_col = if liked { app.accent_color().gamma_multiply(reveal) } else { white };
+        icon_at(ui, l_c, icon::HEART, 13.5, l_col);
+        if live(&l_resp) && let Some(act) = app.heard_like_action(!liked) {
+            app.actions.push(act);
+        }
+    }
+
     if is_live {
         let bar = Rect::from_min_max(pos2(r.left(), r.bottom() - 3.0), r.max);
         ui.painter().rect_filled(bar, 0.0, Color32::from_rgb(0xE0, 0x24, 0x24).gamma_multiply(reveal));
@@ -4220,50 +4326,135 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
     }
 }
 
-/// Collapsible Up Next drawer inside Video PiP: shows upcoming YouTube Mix/related videos
-/// (or the music queue when a music video is playing).
+/// Collapsible Up Next drawer inside Video PiP: always rendered below the video, with a
+/// YouTube-style header (count, Autoplay, Shuffle, Close), virtualized lightweight rows,
+/// subtle bottom edge fade, and a draggable bottom resize handle.
 fn pip_up_next_list(app: &mut App, ui: &mut Ui, area: Rect) {
     let cur_id = app.current_id().map(str::to_owned);
-    if !cur_id.as_deref().is_some_and(|id| app.is_youtube_playing(id)) {
-        up_next_list(app, ui, area);
-        return;
-    }
-    let items = app.yt.up_next_videos(cur_id.as_deref());
-    if items.is_empty() {
-        text_at(ui, area.min + vec2(14.0, 12.0), crate::tr!("ui-empty-queue"), theme::regular(12.5), theme::text_dim(), area.width() - 28.0);
-        return;
-    }
-    let mut list = ui.new_child(egui::UiBuilder::new().max_rect(area.shrink(6.0)));
-    list.spacing_mut().item_spacing.y = 2.0;
-    let mut pick = None;
-    let row_h = 46.0;
-    egui::ScrollArea::vertical().id_salt("pip-yt-up-next").auto_shrink(false).show_rows(&mut list, row_h, items.len(), |ui, rows| {
-        for i in rows {
-            let v = &items[i];
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
-            let resp = named(resp, &v.title).on_hover_cursor(egui::CursorIcon::PointingHand);
-            if resp.hovered() {
-                ui.painter().rect_filled(rect, 6.0, theme::glass(0.10));
+    let is_yt = cur_id.as_deref().is_some_and(|id| app.is_youtube_playing(id));
+
+    // Drawer header bar.
+    let hdr_h = 34.0;
+    let hdr = Rect::from_min_max(area.min, pos2(area.right(), area.top() + hdr_h));
+    ui.painter().rect_filled(hdr, 0.0, theme::panel(0.98));
+    ui.painter().line_segment([pos2(hdr.left(), hdr.bottom()), pos2(hdr.right(), hdr.bottom())], egui::Stroke::new(1.0, theme::glass(0.08)));
+
+    let items_yt = if is_yt { app.yt.up_next_videos(cur_id.as_deref()) } else { Vec::new() };
+    let count_text = if is_yt {
+        format!("{} · {}", crate::tr!("ui-up-next"), items_yt.len())
+    } else {
+        let n = app.queue.entries.len();
+        if n > 0 {
+            let pos = app.queue.index.map_or(0, |i| i + 1);
+            format!("{} · {pos}/{n}", crate::tr!("ui-up-next"))
+        } else {
+            crate::tr!("ui-up-next").to_owned()
+        }
+    };
+    let mut h_ui = ui.new_child(egui::UiBuilder::new().max_rect(hdr.shrink2(vec2(10.0, 4.0))));
+    h_ui.horizontal_centered(|ui| {
+        ui.label(egui::RichText::new(count_text).font(theme::semibold(11.5)).color(theme::text()));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if widgets::icon_button(ui, icon::X, 13.0, crate::tr!("ui-close"), false).clicked() {
+                app.mini.toggle_pip_up_next(ui.ctx());
             }
-            let tw = ((row_h - 8.0) * 16.0 / 9.0).round();
-            let art = Rect::from_min_size(rect.min + Vec2::splat(4.0), vec2(tw, row_h - 8.0));
-            widgets::paint_yt_thumb(ui, art, &v.thumbs, theme::thumb_radius(), 1.0);
-            let x = art.right() + 10.0;
-            let right_w = if v.duration_text.is_empty() { 8.0 } else { 48.0 };
-            let w = (rect.right() - x - right_w).max(20.0);
-            text_at(ui, pos2(x, rect.top() + 6.0), &v.title, theme::semibold(12.0), theme::text(), w);
-            text_at(ui, pos2(x, rect.top() + 24.0), &v.channel, theme::regular(11.0), theme::text_dim(), w);
-            if !v.duration_text.is_empty() {
-                let col = if v.is_live { theme::RED } else { theme::text_faint() };
-                text_at(ui, pos2(rect.right() - 44.0, rect.top() + 16.0), &v.duration_text, theme::regular(10.5), col, 40.0);
+            if is_yt {
+                ui.add_space(4.0);
+                let ap = app.yt.autoplay;
+                let lbl = if ap {
+                    format!("{} ✓", crate::tr!("yt-autoplay"))
+                } else {
+                    crate::tr!("yt-autoplay").to_owned()
+                };
+                if widgets::pill(ui, &lbl, None, ap).clicked() {
+                    app.yt.autoplay = !app.yt.autoplay;
+                }
+            } else {
+                ui.add_space(4.0);
+                let sh_on = app.queue.shuffled();
+                if widgets::icon_button(ui, icon::SHUFFLE, 13.0, crate::tr!("ui-shuffle"), sh_on).clicked() {
+                    app.cycle_shuffle();
+                }
             }
-            if resp.clicked() {
-                pick = Some(v.clone());
+        });
+    });
+
+    // Reserve 6px at the bottom edge for dragging drawer height taller/shorter.
+    let handle_h = 6.0;
+    let body = Rect::from_min_max(pos2(area.left(), hdr.bottom()), pos2(area.right(), (area.bottom() - handle_h).max(hdr.bottom() + 20.0)));
+    if !is_yt {
+        up_next_list(app, ui, body);
+    } else if items_yt.is_empty() {
+        text_at(ui, body.min + vec2(14.0, 12.0), crate::tr!("ui-empty-queue"), theme::regular(12.5), theme::text_dim(), body.width() - 28.0);
+    } else {
+        let mut list = ui.new_child(egui::UiBuilder::new().max_rect(body.shrink2(vec2(6.0, 4.0))));
+        list.spacing_mut().item_spacing.y = 2.0;
+        let mut pick = None;
+        let row_h = 46.0;
+        egui::ScrollArea::vertical().id_salt("pip-yt-up-next").auto_shrink(false).show_rows(&mut list, row_h, items_yt.len(), |ui, rows| {
+            for i in rows {
+                let v = &items_yt[i];
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
+                let resp = named(resp, &v.title).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let is_next = i == 0;
+                if resp.hovered() {
+                    ui.painter().rect_filled(rect, 6.0, theme::glass(0.10));
+                } else if is_next {
+                    ui.painter().rect_filled(rect, 6.0, theme::glass(0.05));
+                }
+                let tw = ((row_h - 8.0) * 16.0 / 9.0).round();
+                let art = Rect::from_min_size(rect.min + Vec2::splat(4.0), vec2(tw, row_h - 8.0));
+                widgets::paint_yt_thumb(ui, art, &v.thumbs, theme::thumb_radius(), 1.0);
+                if v.is_live {
+                    let dot = pos2(art.right() - 8.0, art.bottom() - 8.0);
+                    ui.painter().circle_filled(dot, 3.5, Color32::from_rgb(0xE0, 0x24, 0x24));
+                }
+                let x = art.right() + 10.0;
+                let right_w = if v.duration_text.is_empty() { 8.0 } else { 48.0 };
+                let w = (rect.right() - x - right_w).max(20.0);
+                let title_col = if is_next { app.accent_color() } else { theme::text() };
+                text_at(ui, pos2(x, rect.top() + 6.0), &v.title, theme::semibold(12.0), title_col, w);
+                text_at(ui, pos2(x, rect.top() + 24.0), &v.channel, theme::regular(11.0), theme::text_dim(), w);
+                if !v.duration_text.is_empty() {
+                    let col = if v.is_live { theme::RED } else { theme::text_faint() };
+                    text_at(ui, pos2(rect.right() - 44.0, rect.top() + 16.0), &v.duration_text, theme::regular(10.5), col, 40.0);
+                }
+                if resp.clicked() {
+                    pick = Some(v.clone());
+                }
+            }
+        });
+        if let Some(video) = pick {
+            app.play_youtube_with_history(video, false, true);
+        }
+    }
+
+    // Smooth gradient fade at the bottom of the drawer so the last thumbnail never looks cut.
+    let fade_h = 18.0;
+    let fade_rect = Rect::from_min_max(pos2(body.left(), body.bottom() - fade_h), body.max);
+    super::shell::vgradient(ui.painter(), fade_rect, Color32::TRANSPARENT, theme::panel(0.95));
+
+    // Bottom resize grip to drag drawer height taller/shorter.
+    let grip = Rect::from_min_max(pos2(area.left(), area.bottom() - handle_h), area.max);
+    let gresp = ui.interact(grip, egui::Id::unique("pip-drawer-resize"), Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+    let pill_c = grip.center();
+    let bar_col = if gresp.hovered() || gresp.dragged() { theme::text_dim() } else { theme::glass(0.22) };
+    ui.painter().rect_filled(Rect::from_center_size(pill_c, vec2(32.0, 2.5)), 1.5, bar_col);
+    if gresp.dragged() {
+        let dy = gresp.drag_delta().y;
+        if dy.abs() > 0.25 {
+            let next_h = (app.mini.pip_up_next_h + dy).clamp(DRAWER_MIN_H, DRAWER_MAX_H);
+            if (next_h - app.mini.pip_up_next_h).abs() > 0.25 {
+                let actual = next_h - app.mini.pip_up_next_h;
+                app.mini.pip_up_next_h = next_h;
+                let cur = ui.ctx().content_rect().size();
+                ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(vec2(cur.x, cur.y + actual)));
             }
         }
-    });
-    if let Some(video) = pick {
-        app.play_youtube_with_history(video, false, true);
     }
 }
 
