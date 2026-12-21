@@ -152,6 +152,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     init_logging();
+    disable_windows_power_throttling();
     settle_window_system();
     trim_heap_periodically();
     update::clean_portable();
@@ -471,6 +472,54 @@ fn hwnd(_: &eframe::CreationContext) -> Option<*mut std::ffi::c_void> {
 
 /// Log to stderr in debug builds; release builds have no console, so log to a file
 /// next to the settings (overwritten each launch).
+/// Raise process priority slightly and opt out of Windows 11 EcoQoS / power throttling so
+/// unfocused Mini PiP playback and audio aren't pushed onto E-cores behind background builds.
+#[cfg(windows)]
+fn disable_windows_power_throttling() {
+    use windows::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
+        SetPriorityClass, SetProcessInformation,
+    };
+
+    // SAFETY: modifies only the current process's own scheduling/throttling policy.
+    unsafe {
+        let proc_handle = GetCurrentProcess();
+        let _ = SetPriorityClass(proc_handle, ABOVE_NORMAL_PRIORITY_CLASS);
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        let _ = SetProcessInformation(
+            proc_handle,
+            ProcessPowerThrottling,
+            &state as *const _ as *const _,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn disable_windows_power_throttling() {}
+
+/// Boost a real-time media thread on Windows (`high = true` for audio, `false` for video
+/// decode) so background compiles or browser bursts don't starve playback.
+#[cfg(windows)]
+pub(crate) fn boost_media_thread(high: bool) {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+    };
+    let prio = if high { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL };
+    // SAFETY: adjusts only the calling thread's priority.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), prio);
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn boost_media_thread(_high: bool) {}
+
 fn init_logging() {
     let mut builder = env_logger::Builder::from_env(
         // A test build can be made more talkative: YTM_DEFAULT_LOG=warn,ytm_rs=debug cargo build.

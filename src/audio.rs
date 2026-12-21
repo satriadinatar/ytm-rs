@@ -2029,6 +2029,7 @@ fn run(
     events: Sender<AudioEvent>,
     wake: impl Fn(),
 ) {
+    crate::boost_media_thread(true);
     // An open device costs CPU even while silent, and keeps Windows awake: it waits for
     // the first song, as after `IDLE_CLOSE`.
     let (mut output, found) = Output::new(device);

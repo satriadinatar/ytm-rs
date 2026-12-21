@@ -690,6 +690,7 @@ impl AudioWorker {
     }
 
     fn run(&mut self, tx: Sender<Vec<f32>>) {
+        crate::boost_media_thread(true);
         let mut errors = 0u32;
         while self.alive() {
             if self.pending.is_empty() {
@@ -794,6 +795,7 @@ impl VideoWorker {
     }
 
     fn run(&mut self) {
+        crate::boost_media_thread(false);
         let mut errors = 0u32;
         while self.alive() {
             if self.hub.current().0.is_none() {
@@ -923,6 +925,7 @@ impl Session {
     }
 
     fn run(&mut self, tx: Sender<Vec<f32>>, rate: u32, channels: u16) {
+        crate::boost_media_thread(true);
         let mut errors = 0u32;
         while self.alive() {
             if self.pending.is_empty() {
