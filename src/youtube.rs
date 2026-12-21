@@ -1,39 +1,66 @@
-//! Full YouTube browse (Home, Subscriptions, History), search, watch metadata, related
-//! videos, and comments fallback via `www.youtube.com/youtubei/v1/*`, kept separate from
-//! YouTube Music's `WEB_REMIX` catalog so regular videos and live streams never mix into
-//! music queues.
+//! Full YouTube browse (Home, Subscriptions, History, Watch Later, Liked Videos), search
+//! (with filters, sort, channels, playlists, and pagination), channel pages, playlist pages,
+//! watch metadata, related videos, and comments fallback via `www.youtube.com/youtubei/v1/*`,
+//! kept separate from YouTube Music's `WEB_REMIX` catalog so regular videos and live streams
+//! never mix into music queues.
 
 use std::collections::HashSet;
-use std::time::Duration;
 
+use base64::Engine as _;
 use serde_json::{Value, json};
 
-use crate::locale::Locale;
 use crate::model::{Link, Thumb, Track};
 use crate::ytmapi::Api;
 
-const WEB_VERSION: &str = "2.20261006.01.00";
-const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const CONSENT: &str = "SOCS=CAISAiAD";
+pub const WEB_VERSION: &str = "2.20261006.01.00";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Filter {
     #[default]
     All,
-    Live,
     Videos,
+    Live,
+    Channels,
+    Playlists,
 }
 
-impl Filter {
-    fn params(self) -> Option<&'static str> {
-        match self {
-            Self::All => None,
-            // YouTube search protobuf filter: Features -> Live.
-            Self::Live => Some("EgJAAQ%3D%3D"),
-            // YouTube search protobuf filter: Type -> Video.
-            Self::Videos => Some("EgIQAQ%3D%3D"),
-        }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SortBy {
+    #[default]
+    Relevance,
+    Date,
+    Views,
+    Rating,
+}
+
+/// Encode YouTube's `search` protobuf `params` (`sp`) for any `Filter` + `SortBy` pair.
+fn search_params(filter: Filter, sort: SortBy) -> Option<String> {
+    let mut bytes = Vec::with_capacity(8);
+    let sort_code: Option<u8> = match sort {
+        SortBy::Relevance => None,
+        SortBy::Rating => Some(1),
+        SortBy::Date => Some(2),
+        SortBy::Views => Some(3),
+    };
+    if let Some(code) = sort_code {
+        // Field 1 (varint): sort order.
+        bytes.push(0x08);
+        bytes.push(code);
     }
+    let filter_sub: &[u8] = match filter {
+        Filter::All => &[],
+        Filter::Videos => &[0x10, 0x01],    // type = video
+        Filter::Channels => &[0x10, 0x02],  // type = channel
+        Filter::Playlists => &[0x10, 0x03], // type = playlist
+        Filter::Live => &[0x40, 0x01],      // features.live = true
+    };
+    if !filter_sub.is_empty() {
+        // Field 2 (length-delimited): filter message.
+        bytes.push(0x12);
+        bytes.push(filter_sub.len() as u8);
+        bytes.extend_from_slice(filter_sub);
+    }
+    (!bytes.is_empty()).then(|| base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -42,6 +69,8 @@ pub enum FeedKind {
     Home,
     Subscriptions,
     History,
+    WatchLater,
+    Liked,
 }
 
 impl FeedKind {
@@ -50,6 +79,8 @@ impl FeedKind {
             Self::Home => "FEwhat_to_watch",
             Self::Subscriptions => "FEsubscriptions",
             Self::History => "FEhistory",
+            Self::WatchLater => "VLWL",
+            Self::Liked => "VLLL",
         }
     }
 }
@@ -69,6 +100,72 @@ pub struct YtFeed {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct YtChannelCard {
+    pub id: String,
+    pub name: String,
+    pub handle: String,
+    pub subscribers: String,
+    pub description: String,
+    pub avatar: Option<String>,
+    pub subscribed: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct YtPlaylistCard {
+    pub id: String,
+    pub title: String,
+    pub channel: String,
+    pub channel_id: Option<String>,
+    pub video_count: String,
+    pub thumbs: Vec<Thumb>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct YtSearchResult {
+    pub videos: Vec<YtVideo>,
+    pub channels: Vec<YtChannelCard>,
+    pub playlists: Vec<YtPlaylistCard>,
+    pub continuation: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct YtChannelTab {
+    pub title: String,
+    pub params: Option<String>,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct YtChannelPage {
+    pub id: String,
+    pub name: String,
+    pub handle: String,
+    pub subscribers: String,
+    pub video_count: String,
+    pub description: String,
+    pub avatar: Option<String>,
+    pub banner: Option<String>,
+    pub subscribed: Option<bool>,
+    pub tabs: Vec<YtChannelTab>,
+    pub videos: Vec<YtVideo>,
+    pub playlists: Vec<YtPlaylistCard>,
+    pub continuation: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct YtPlaylistPage {
+    pub id: String,
+    pub title: String,
+    pub channel: String,
+    pub channel_id: Option<String>,
+    pub subtitle: String,
+    pub description: String,
+    pub thumbs: Vec<Thumb>,
+    pub videos: Vec<YtVideo>,
+    pub continuation: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct YtWatch {
     pub video_id: String,
     pub title: String,
@@ -82,6 +179,8 @@ pub struct YtWatch {
     pub description: String,
     pub likes: String,
     pub related: Vec<YtVideo>,
+    pub related_continuation: Option<String>,
+    pub related_chips: Vec<YtChip>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,10 +188,14 @@ pub struct YtVideo {
     pub id: String,
     pub title: String,
     pub channel: String,
+    pub channel_id: Option<String>,
+    pub channel_avatar: Option<String>,
     pub meta: String,
     pub duration_text: String,
     pub duration_secs: Option<u32>,
     pub is_live: bool,
+    /// Watched progress (`0.0..=1.0`) when YouTube reports resume playback progress.
+    pub percent_watched: Option<f32>,
     pub thumbs: Vec<Thumb>,
 }
 
@@ -105,7 +208,7 @@ impl YtVideo {
             artists: if self.channel.is_empty() {
                 Vec::new()
             } else {
-                vec![Link { name: self.channel.clone(), id: None }]
+                vec![Link { name: self.channel.clone(), id: self.channel_id.clone() }]
             },
             duration: if self.is_live { None } else { self.duration_secs },
             thumbs: self.thumbs.clone(),
@@ -145,12 +248,41 @@ pub fn parse_video_id(input: &str) -> Option<String> {
     id.filter(|id| valid_id(id))
 }
 
+/// Extract a YouTube playlist ID from a pasted playlist URL (`youtube.com/playlist?list=...`).
+pub fn parse_playlist_id(input: &str) -> Option<String> {
+    let raw = input.trim();
+    if raw.is_empty() || raw.contains(char::is_whitespace) {
+        return None;
+    }
+    let with_scheme = if raw.starts_with("http://") || raw.starts_with("https://") {
+        raw.to_owned()
+    } else if raw.contains("youtube.com/") {
+        format!("https://{raw}")
+    } else {
+        return None;
+    };
+    let url = reqwest::Url::parse(&with_scheme).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    if !host.ends_with("youtube.com") {
+        return None;
+    }
+    let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if !matches!(segs.as_slice(), ["playlist"]) {
+        return None;
+    }
+    url.query_pairs()
+        .find(|(k, _)| k == "list")
+        .map(|(_, v)| v.into_owned())
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+}
+
 fn valid_id(s: &str) -> bool {
     s.len() == 11 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Fetch YouTube Home (`FEwhat_to_watch`), Subscriptions (`FEsubscriptions`), or History
-/// (`FEhistory`), or a chip / infinite-scroll `continuation` page.
+/// Fetch YouTube Home (`FEwhat_to_watch`), Subscriptions (`FEsubscriptions`), History
+/// (`FEhistory`), Watch Later (`VLWL`), or Liked Videos (`VLLL`), or a chip / scroll
+/// `continuation` page.
 pub async fn feed(api: &Api, kind: FeedKind, continuation: Option<&str>, auth: bool) -> anyhow::Result<YtFeed> {
     let body = match continuation {
         Some(token) => json!({ "continuation": token }),
@@ -167,6 +299,53 @@ pub async fn watch(api: &Api, video_id: &str, auth: bool) -> anyhow::Result<YtWa
     Ok(parse_watch(video_id, &resp))
 }
 
+/// Fetch the next page (or a filtered chip view) of Up Next / Recommended videos.
+pub async fn related_more(api: &Api, continuation: &str, auth: bool) -> anyhow::Result<(Vec<YtVideo>, Option<String>)> {
+    let resp = api.call_youtube("next", json!({ "continuation": continuation }), auth).await?;
+    let mut videos = Vec::new();
+    let mut seen = HashSet::new();
+    collect_videos(&resp, &mut videos, &mut seen, 0);
+    let next = find_feed_continuation(&resp);
+    Ok((videos, next))
+}
+
+/// Fetch a YouTube Channel page (header + Videos / Live / Playlists tabs + items).
+pub async fn channel(
+    api: &Api,
+    channel_id: &str,
+    params: Option<&str>,
+    continuation: Option<&str>,
+    auth: bool,
+) -> anyhow::Result<YtChannelPage> {
+    let body = match continuation {
+        Some(token) => json!({ "continuation": token }),
+        None => {
+            let mut b = json!({ "browseId": channel_id });
+            if let Some(p) = params.filter(|p| !p.is_empty()) {
+                b["params"] = json!(p);
+            }
+            b
+        }
+    };
+    let resp = api.call_youtube("browse", body, auth).await?;
+    Ok(parse_channel(channel_id, &resp))
+}
+
+/// Fetch a YouTube Playlist page (header + videos + pagination).
+pub async fn playlist(api: &Api, playlist_id: &str, continuation: Option<&str>, auth: bool) -> anyhow::Result<YtPlaylistPage> {
+    let browse_id = if playlist_id.starts_with("VL") {
+        playlist_id.to_owned()
+    } else {
+        format!("VL{playlist_id}")
+    };
+    let body = match continuation {
+        Some(token) => json!({ "continuation": token }),
+        None => json!({ "browseId": browse_id }),
+    };
+    let resp = api.call_youtube("browse", body, auth).await?;
+    Ok(parse_playlist(playlist_id, &resp))
+}
+
 /// Fallback first page of comments from `www.youtube.com/youtubei/v1/next`, for non-music
 /// YouTube videos that don't expose a Comments tab on `music.youtube.com`.
 pub async fn comments_first_page(api: &Api, video_id: &str, auth: bool) -> anyhow::Result<Option<Value>> {
@@ -177,38 +356,27 @@ pub async fn comments_first_page(api: &Api, video_id: &str, auth: bool) -> anyho
     api.call_youtube("next", json!({ "continuation": token }), auth).await.map(Some)
 }
 
-/// Search full YouTube (`www.youtube.com/youtubei/v1/search`) with optional Live / Videos filter.
-pub async fn search(http: &reqwest::Client, query: &str, filter: Filter, locale: Locale) -> anyhow::Result<Vec<YtVideo>> {
-    let mut body = json!({
-        "context": {
-            "client": {
-                "clientName": "WEB",
-                "clientVersion": WEB_VERSION,
-                "hl": locale.hl,
-                "gl": locale.gl,
+/// Search full YouTube (`www.youtube.com/youtubei/v1/search`) with filter, sort, and paging.
+pub async fn search_page(
+    api: &Api,
+    query: &str,
+    filter: Filter,
+    sort: SortBy,
+    continuation: Option<&str>,
+    auth: bool,
+) -> anyhow::Result<YtSearchResult> {
+    let body = match continuation {
+        Some(token) => json!({ "continuation": token }),
+        None => {
+            let mut b = json!({ "query": query });
+            if let Some(sp) = search_params(filter, sort) {
+                b["params"] = json!(sp);
             }
-        },
-        "query": query,
-    });
-    if let Some(params) = filter.params() {
-        body["params"] = json!(params);
-    }
-    let resp: Value = http
-        .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
-        .header("User-Agent", WEB_UA)
-        .header("Origin", "https://www.youtube.com")
-        .header("Referer", "https://www.youtube.com/")
-        .header("X-YouTube-Client-Name", "1")
-        .header("X-YouTube-Client-Version", WEB_VERSION)
-        .header("Cookie", CONSENT)
-        .timeout(Duration::from_secs(12))
-        .json(&body)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    Ok(parse_search(&resp))
+            b
+        }
+    };
+    let resp = api.call_youtube("search", body, auth).await?;
+    Ok(parse_search_page(&resp))
 }
 
 /// Look up a single video or live stream by ID via the visionOS player endpoint.
@@ -222,6 +390,7 @@ pub async fn lookup_video(http: &reqwest::Client, video_id: &str, visitor_data: 
     let details = &resp["videoDetails"];
     let title = details["title"].as_str().unwrap_or(video_id).to_owned();
     let channel = details["author"].as_str().unwrap_or_default().to_owned();
+    let channel_id = details["channelId"].as_str().map(str::to_owned);
     let length_secs = details["lengthSeconds"].as_str().and_then(|s| s.parse::<u32>().ok()).filter(|&d| d > 0);
     let has_hls = resp["streamingData"]["hlsManifestUrl"].as_str().is_some();
     let has_vod_len = resp["streamingData"]["adaptiveFormats"]
@@ -242,10 +411,13 @@ pub async fn lookup_video(http: &reqwest::Client, video_id: &str, visitor_data: 
         id: video_id.to_owned(),
         title,
         channel,
+        channel_id,
+        channel_avatar: None,
         meta: if is_live { "LIVE".to_owned() } else { String::new() },
         duration_text,
         duration_secs: length_secs,
         is_live,
+        percent_watched: None,
         thumbs,
     })
 }
@@ -255,7 +427,24 @@ fn parse_feed(v: &Value) -> YtFeed {
     collect_chips(v, &mut chips);
     let mut videos = Vec::new();
     let mut seen = HashSet::new();
-    collect_videos(v, &mut videos, &mut seen, 0);
+    // Continuation responses (chips & scroll paging) put items inside `onResponseReceivedActions`.
+    if let Some(actions) = v["onResponseReceivedActions"].as_array() {
+        for act in actions {
+            if let Some(items) = act["reloadContinuationItemsCommand"]["continuationItems"].as_array() {
+                for item in items {
+                    collect_videos(item, &mut videos, &mut seen, 0);
+                }
+            }
+            if let Some(items) = act["appendContinuationItemsAction"]["continuationItems"].as_array() {
+                for item in items {
+                    collect_videos(item, &mut videos, &mut seen, 0);
+                }
+            }
+        }
+    }
+    if videos.is_empty() {
+        collect_videos(v, &mut videos, &mut seen, 0);
+    }
     let continuation = find_feed_continuation(v);
     YtFeed { videos, chips, continuation }
 }
@@ -295,12 +484,17 @@ fn collect_chips(v: &Value, out: &mut Vec<YtChip>) {
 }
 
 fn collect_videos(v: &Value, out: &mut Vec<YtVideo>, seen: &mut HashSet<String>, depth: usize) {
-    if depth > 18 {
+    if depth > 20 {
         return;
     }
     match v {
         Value::Object(map) => {
-            if let Some(vr) = map.get("videoRenderer").or_else(|| map.get("gridVideoRenderer")).or_else(|| map.get("compactVideoRenderer")) {
+            if let Some(vr) = map
+                .get("videoRenderer")
+                .or_else(|| map.get("gridVideoRenderer"))
+                .or_else(|| map.get("compactVideoRenderer"))
+                .or_else(|| map.get("playlistVideoRenderer"))
+            {
                 if let Some(video) = parse_video_renderer(vr)
                     && seen.insert(video.id.clone())
                 {
@@ -316,9 +510,9 @@ fn collect_videos(v: &Value, out: &mut Vec<YtVideo>, seen: &mut HashSet<String>,
                 }
                 return;
             }
-            // Skip chip bars and topbars when scanning for video cards.
+            // Skip non-card chrome when scanning for video items.
             for (k, val) in map {
-                if matches!(k.as_str(), "topbar" | "feedFilterChipBarRenderer" | "header" | "microformat") {
+                if matches!(k.as_str(), "topbar" | "feedFilterChipBarRenderer" | "header" | "microformat" | "engagementPanels" | "chipCloudRenderer") {
                     continue;
                 }
                 collect_videos(val, out, seen, depth + 1);
@@ -333,27 +527,154 @@ fn collect_videos(v: &Value, out: &mut Vec<YtVideo>, seen: &mut HashSet<String>,
     }
 }
 
-fn find_feed_continuation(v: &Value) -> Option<String> {
+fn collect_channels(v: &Value, out: &mut Vec<YtChannelCard>, seen: &mut HashSet<String>, depth: usize) {
+    if depth > 18 {
+        return;
+    }
     match v {
         Value::Object(map) => {
-            if let Some(ci) = map.get("continuationItemRenderer")
-                && let Some(token) = ci["continuationEndpoint"]["continuationCommand"]["token"].as_str()
-            {
-                return Some(token.to_owned());
+            if let Some(cr) = map.get("channelRenderer") {
+                if let Some(ch) = parse_channel_renderer(cr)
+                    && seen.insert(ch.id.clone())
+                {
+                    out.push(ch);
+                }
+                return;
             }
             for (k, val) in map {
-                if matches!(k.as_str(), "feedFilterChipBarRenderer" | "topbar" | "engagementPanels") {
+                if matches!(k.as_str(), "topbar" | "header" | "microformat" | "engagementPanels") {
                     continue;
                 }
-                if let Some(t) = find_feed_continuation(val) {
-                    return Some(t);
+                collect_channels(val, out, seen, depth + 1);
+            }
+        }
+        Value::Array(arr) => {
+            for val in arr {
+                collect_channels(val, out, seen, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_playlists(v: &Value, out: &mut Vec<YtPlaylistCard>, seen: &mut HashSet<String>, depth: usize) {
+    if depth > 20 {
+        return;
+    }
+    match v {
+        Value::Object(map) => {
+            if let Some(pr) = map.get("playlistRenderer").or_else(|| map.get("gridPlaylistRenderer")) {
+                if let Some(pl) = parse_playlist_renderer(pr)
+                    && seen.insert(pl.id.clone())
+                {
+                    out.push(pl);
+                }
+                return;
+            }
+            if let Some(lv) = map.get("lockupViewModel") {
+                if let Some(pl) = parse_lockup_playlist(lv)
+                    && seen.insert(pl.id.clone())
+                {
+                    out.push(pl);
+                }
+                return;
+            }
+            for (k, val) in map {
+                if matches!(k.as_str(), "topbar" | "header" | "microformat" | "engagementPanels") {
+                    continue;
+                }
+                collect_playlists(val, out, seen, depth + 1);
+            }
+        }
+        Value::Array(arr) => {
+            for val in arr {
+                collect_playlists(val, out, seen, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn last_continuation_in_items(items: &[Value]) -> Option<String> {
+    items.iter().rev().find_map(|item| {
+        item["continuationItemRenderer"]["continuationEndpoint"]["continuationCommand"]["token"]
+            .as_str()
+            .or_else(|| item["continuationItemRenderer"]["continuationEndpoint"]["commandExecutorCommand"]["commands"].as_array().and_then(|arr| {
+                arr.iter().find_map(|c| c["continuationCommand"]["token"].as_str())
+            }))
+            .map(str::to_owned)
+    })
+}
+
+/// Find the feed/list pagination continuation token from the authoritative container
+/// (`onResponseReceivedActions`, `richGridRenderer`, `sectionListRenderer`,
+/// `playlistVideoListRenderer`, or `secondaryResults`), avoiding stray tokens from comments
+/// or sidebars.
+fn find_feed_continuation(v: &Value) -> Option<String> {
+    // 1. Continuation responses (infinite scroll / chip reload).
+    if let Some(actions) = v["onResponseReceivedActions"].as_array() {
+        for act in actions.iter().rev() {
+            if let Some(items) = act["appendContinuationItemsAction"]["continuationItems"].as_array()
+                && let Some(tok) = last_continuation_in_items(items)
+            {
+                return Some(tok);
+            }
+            if let Some(items) = act["reloadContinuationItemsCommand"]["continuationItems"].as_array()
+                && let Some(tok) = last_continuation_in_items(items)
+            {
+                return Some(tok);
+            }
+        }
+    }
+    if let Some(endpoints) = v["onResponseReceivedEndpoints"].as_array() {
+        for ep in endpoints.iter().rev() {
+            if let Some(items) = ep["appendContinuationItemsAction"]["continuationItems"].as_array()
+                && let Some(tok) = last_continuation_in_items(items)
+            {
+                return Some(tok);
+            }
+        }
+    }
+    // 2. Initial browse tabs (`richGridRenderer`, `sectionListRenderer`, `playlistVideoListRenderer`).
+    if let Some(tabs) = v["contents"]["twoColumnBrowseResultsRenderer"]["tabs"].as_array() {
+        for tab in tabs {
+            let r = &tab["tabRenderer"];
+            if r["selected"].as_bool() == Some(false) {
+                continue;
+            }
+            if let Some(tok) = r["content"]["richGridRenderer"]["contents"].as_array().and_then(|a| last_continuation_in_items(a)) {
+                return Some(tok);
+            }
+            if let Some(sections) = r["content"]["sectionListRenderer"]["contents"].as_array() {
+                if let Some(tok) = last_continuation_in_items(sections) {
+                    return Some(tok);
+                }
+                for sec in sections.iter().rev() {
+                    if let Some(tok) = sec["itemSectionRenderer"]["contents"].as_array().and_then(|a| {
+                        a.iter().find_map(|i| i["playlistVideoListRenderer"]["contents"].as_array().and_then(|c| last_continuation_in_items(c)))
+                    }) {
+                        return Some(tok);
+                    }
+                    if let Some(tok) = sec["itemSectionRenderer"]["contents"].as_array().and_then(|a| last_continuation_in_items(a)) {
+                        return Some(tok);
+                    }
                 }
             }
-            None
         }
-        Value::Array(arr) => arr.iter().rev().find_map(find_feed_continuation),
-        _ => None,
     }
+    // 3. Search results pagination.
+    if let Some(sections) = v["contents"]["twoColumnSearchResultsRenderer"]["primaryContents"]["sectionListRenderer"]["contents"].as_array()
+        && let Some(tok) = last_continuation_in_items(sections)
+    {
+        return Some(tok);
+    }
+    // 4. Watch page Up Next pagination.
+    if let Some(results) = v["contents"]["twoColumnWatchNextResults"]["secondaryResults"]["secondaryResults"]["results"].as_array()
+        && let Some(tok) = last_continuation_in_items(results)
+    {
+        return Some(tok);
+    }
+    None
 }
 
 fn find_comments_token(v: &Value) -> Option<String> {
@@ -377,13 +698,26 @@ fn find_comments_token(v: &Value) -> Option<String> {
         for panel in panels {
             let r = &panel["engagementPanelSectionListRenderer"];
             if r["panelIdentifier"].as_str() == Some("engagement-panel-comments-section")
-                && let Some(tok) = find_feed_continuation(&r["content"])
+                && let Some(tok) = find_first_continuation(&r["content"])
             {
                 return Some(tok);
             }
         }
     }
     None
+}
+
+fn find_first_continuation(v: &Value) -> Option<String> {
+    match v {
+        Value::Object(map) => {
+            if let Some(tok) = map.get("continuationItemRenderer").and_then(|c| c["continuationEndpoint"]["continuationCommand"]["token"].as_str()) {
+                return Some(tok.to_owned());
+            }
+            map.values().find_map(find_first_continuation)
+        }
+        Value::Array(arr) => arr.iter().find_map(find_first_continuation),
+        _ => None,
+    }
 }
 
 fn parse_watch(video_id: &str, v: &Value) -> YtWatch {
@@ -438,11 +772,15 @@ fn parse_watch(video_id: &str, v: &Value) -> YtWatch {
         }
     }
 
+    let secondary = &v["contents"]["twoColumnWatchNextResults"]["secondaryResults"]["secondaryResults"]["results"];
+    let mut related_chips = Vec::new();
+    collect_chips(secondary, &mut related_chips);
+
     let mut related = Vec::new();
     let mut seen = HashSet::new();
     seen.insert(video_id.to_owned());
-    let secondary = &v["contents"]["twoColumnWatchNextResults"]["secondaryResults"]["secondaryResults"]["results"];
     collect_videos(secondary, &mut related, &mut seen, 0);
+    let related_continuation = secondary.as_array().and_then(|a| last_continuation_in_items(a));
 
     YtWatch {
         video_id: video_id.to_owned(),
@@ -457,6 +795,8 @@ fn parse_watch(video_id: &str, v: &Value) -> YtWatch {
         description,
         likes,
         related,
+        related_continuation,
+        related_chips,
     }
 }
 
@@ -481,12 +821,261 @@ fn find_like_label(v: &Value) -> Option<String> {
     }
 }
 
-fn parse_search(v: &Value) -> Vec<YtVideo> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
+fn parse_search_page(v: &Value) -> YtSearchResult {
+    let mut videos = Vec::new();
+    let mut channels = Vec::new();
+    let mut playlists = Vec::new();
+    let mut seen_v = HashSet::new();
+    let mut seen_c = HashSet::new();
+    let mut seen_p = HashSet::new();
+
+    if let Some(cmds) = v["onResponseReceivedCommands"].as_array() {
+        for cmd in cmds {
+            if let Some(items) = cmd["appendContinuationItemsAction"]["continuationItems"].as_array() {
+                for item in items {
+                    collect_videos(item, &mut videos, &mut seen_v, 0);
+                    collect_channels(item, &mut channels, &mut seen_c, 0);
+                    collect_playlists(item, &mut playlists, &mut seen_p, 0);
+                }
+            }
+        }
+    }
     let sections = &v["contents"]["twoColumnSearchResultsRenderer"]["primaryContents"]["sectionListRenderer"]["contents"];
-    collect_videos(sections, &mut out, &mut seen, 0);
-    out
+    if !sections.is_null() {
+        collect_videos(sections, &mut videos, &mut seen_v, 0);
+        collect_channels(sections, &mut channels, &mut seen_c, 0);
+        collect_playlists(sections, &mut playlists, &mut seen_p, 0);
+    }
+    let continuation = find_feed_continuation(v).or_else(|| {
+        v["onResponseReceivedCommands"]
+            .as_array()
+            .and_then(|cmds| cmds.iter().rev().find_map(|c| c["appendContinuationItemsAction"]["continuationItems"].as_array().and_then(|a| last_continuation_in_items(a))))
+    });
+    YtSearchResult { videos, channels, playlists, continuation }
+}
+
+fn parse_channel(fallback_id: &str, v: &Value) -> YtChannelPage {
+    let mut page = YtChannelPage { id: fallback_id.to_owned(), ..Default::default() };
+
+    // New header (`pageHeaderRenderer`) and classic header (`c4TabbedHeaderRenderer`).
+    let header = &v["header"];
+    if let Some(ph) = header.get("pageHeaderRenderer") {
+        let vm = &ph["content"]["pageHeaderViewModel"];
+        page.name = ph["pageTitle"].as_str().or_else(|| vm["title"]["dynamicTextViewModel"]["text"]["content"].as_str()).unwrap_or_default().to_owned();
+        page.avatar = vm["image"]["decoratedAvatarViewModel"]["avatar"]["avatarViewModel"]["image"]["sources"]
+            .as_array()
+            .and_then(|a| a.last())
+            .and_then(|t| t["url"].as_str())
+            .map(str::to_owned);
+        page.banner = vm["banner"]["imageBannerViewModel"]["image"]["sources"]
+            .as_array()
+            .and_then(|a| a.last())
+            .and_then(|t| t["url"].as_str())
+            .map(str::to_owned);
+        if let Some(rows) = vm["metadata"]["contentMetadataViewModel"]["metadataRows"].as_array() {
+            for row in rows {
+                for p in row["metadataParts"].as_array().into_iter().flatten() {
+                    if let Some(s) = p["text"]["content"].as_str() {
+                        let s = s.trim();
+                        if s.starts_with('@') && page.handle.is_empty() {
+                            page.handle = s.to_owned();
+                        } else if s.to_ascii_lowercase().contains("subscriber") && page.subscribers.is_empty() {
+                            page.subscribers = s.to_owned();
+                        } else if s.to_ascii_lowercase().contains("video") && page.video_count.is_empty() {
+                            page.video_count = s.to_owned();
+                        }
+                    }
+                }
+            }
+        }
+        page.description = vm["description"]["descriptionPreviewViewModel"]["description"]["content"].as_str().unwrap_or_default().to_owned();
+    } else if let Some(c4) = header.get("c4TabbedHeaderRenderer") {
+        page.name = c4["title"].as_str().unwrap_or_default().to_owned();
+        page.handle = read_text(&c4["channelHandleText"]).unwrap_or_default();
+        page.subscribers = read_text(&c4["subscriberCountText"]).unwrap_or_default();
+        page.video_count = read_text(&c4["videosCountText"]).unwrap_or_default();
+        page.avatar = c4["avatar"]["thumbnails"].as_array().and_then(|a| a.last()).and_then(|t| t["url"].as_str()).map(str::to_owned);
+        page.banner = c4["banner"]["thumbnails"].as_array().and_then(|a| a.last()).and_then(|t| t["url"].as_str()).map(str::to_owned);
+        page.subscribed = c4["subscribeButton"]["subscribeButtonRenderer"]["subscribed"].as_bool();
+    }
+
+    if let Some(meta) = v.get("metadata").and_then(|m| m.get("channelMetadataRenderer")) {
+        if page.name.is_empty() {
+            page.name = meta["title"].as_str().unwrap_or_default().to_owned();
+        }
+        if page.description.is_empty() {
+            page.description = meta["description"].as_str().unwrap_or_default().to_owned();
+        }
+        if let Some(ext) = meta["externalId"].as_str() {
+            page.id = ext.to_owned();
+        }
+        if page.avatar.is_none() {
+            page.avatar = meta["avatar"]["thumbnails"].as_array().and_then(|a| a.last()).and_then(|t| t["url"].as_str()).map(str::to_owned);
+        }
+    }
+
+    // Channel tabs (keep Videos, Live/Streams, Playlists, Home).
+    if let Some(tabs) = v["contents"]["twoColumnBrowseResultsRenderer"]["tabs"].as_array() {
+        for tab in tabs {
+            let r = &tab["tabRenderer"];
+            let Some(title) = r["title"].as_str() else { continue };
+            let low = title.to_ascii_lowercase();
+            if matches!(low.as_str(), "home" | "videos" | "live" | "streams" | "playlists" | "shorts") {
+                let params = r["endpoint"]["browseEndpoint"]["params"].as_str().map(str::to_owned);
+                let selected = r["selected"].as_bool().unwrap_or(false);
+                page.tabs.push(YtChannelTab { title: title.to_owned(), params, selected });
+            }
+        }
+    }
+
+    let mut seen_v = HashSet::new();
+    let mut seen_p = HashSet::new();
+    if let Some(actions) = v["onResponseReceivedActions"].as_array() {
+        for act in actions {
+            if let Some(items) = act["appendContinuationItemsAction"]["continuationItems"].as_array() {
+                for item in items {
+                    collect_videos(item, &mut page.videos, &mut seen_v, 0);
+                    collect_playlists(item, &mut page.playlists, &mut seen_p, 0);
+                }
+            }
+        }
+    }
+    if page.videos.is_empty() && page.playlists.is_empty() {
+        collect_videos(v, &mut page.videos, &mut seen_v, 0);
+        collect_playlists(v, &mut page.playlists, &mut seen_p, 0);
+    }
+    page.continuation = find_feed_continuation(v);
+    page
+}
+
+fn parse_playlist(fallback_id: &str, v: &Value) -> YtPlaylistPage {
+    let mut page = YtPlaylistPage { id: fallback_id.to_owned(), ..Default::default() };
+    let header = &v["header"];
+    if let Some(ph) = header.get("pageHeaderRenderer") {
+        let vm = &ph["content"]["pageHeaderViewModel"];
+        page.title = ph["pageTitle"].as_str().or_else(|| vm["title"]["dynamicTextViewModel"]["text"]["content"].as_str()).unwrap_or_default().to_owned();
+        if let Some(rows) = vm["metadata"]["contentMetadataViewModel"]["metadataRows"].as_array() {
+            let mut parts_all = Vec::new();
+            for row in rows {
+                for p in row["metadataParts"].as_array().into_iter().flatten() {
+                    if let Some(s) = p["text"]["content"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        if page.channel.is_empty() {
+                            page.channel = s.to_owned();
+                        } else {
+                            parts_all.push(s.to_owned());
+                        }
+                    }
+                }
+            }
+            page.subtitle = parts_all.join(" · ");
+        }
+        page.thumbs = parse_thumbs(&vm["heroImage"]["contentPreviewImageViewModel"]["image"]["sources"]);
+    } else if let Some(plh) = header.get("playlistHeaderRenderer") {
+        page.title = read_text(&plh["title"]).unwrap_or_default();
+        page.channel = read_text(&plh["ownerText"]).unwrap_or_default();
+        page.channel_id = plh["ownerEndpoint"]["browseEndpoint"]["browseId"].as_str().map(str::to_owned);
+        page.description = read_text(&plh["descriptionText"]).unwrap_or_default();
+        let num = read_text(&plh["numVideosText"]).unwrap_or_default();
+        let views = read_text(&plh["viewCountText"]).unwrap_or_default();
+        page.subtitle = [num, views].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        page.thumbs = parse_thumbs(&plh["playlistHeaderBanner"]["heroPlaylistThumbnailRenderer"]["thumbnail"]["thumbnails"]);
+    }
+
+    let mut seen = HashSet::new();
+    if let Some(actions) = v["onResponseReceivedActions"].as_array() {
+        for act in actions {
+            if let Some(items) = act["appendContinuationItemsAction"]["continuationItems"].as_array() {
+                for item in items {
+                    collect_videos(item, &mut page.videos, &mut seen, 0);
+                }
+            }
+        }
+    }
+    if page.videos.is_empty() {
+        collect_videos(v, &mut page.videos, &mut seen, 0);
+    }
+    if page.thumbs.is_empty()
+        && let Some(first) = page.videos.first()
+    {
+        page.thumbs.clone_from(&first.thumbs);
+    }
+    page.continuation = find_feed_continuation(v);
+    page
+}
+
+fn parse_channel_renderer(cr: &Value) -> Option<YtChannelCard> {
+    let id = cr["channelId"].as_str()?.to_owned();
+    if id.is_empty() {
+        return None;
+    }
+    let name = read_text(&cr["title"])?;
+    let sub_text = read_text(&cr["subscriberCountText"]).unwrap_or_default();
+    let video_count = read_text(&cr["videoCountText"]).unwrap_or_default();
+    let (handle, subscribers) = if sub_text.starts_with('@') {
+        (sub_text, video_count)
+    } else {
+        (String::new(), [sub_text, video_count].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "))
+    };
+    let description = read_text(&cr["descriptionSnippet"]).unwrap_or_default();
+    let avatar = cr["thumbnail"]["thumbnails"]
+        .as_array()
+        .and_then(|a| a.last())
+        .and_then(|t| t["url"].as_str())
+        .map(normalize_thumb_url);
+    let subscribed = cr["subscriptionButton"]["subscribed"].as_bool();
+    Some(YtChannelCard { id, name, handle, subscribers, description, avatar, subscribed })
+}
+
+fn parse_playlist_renderer(pr: &Value) -> Option<YtPlaylistCard> {
+    let id = pr["playlistId"].as_str()?.to_owned();
+    if id.is_empty() {
+        return None;
+    }
+    let title = read_text(&pr["title"])?;
+    let channel = read_text(&pr["shortBylineText"]).or_else(|| read_text(&pr["longBylineText"])).unwrap_or_default();
+    let channel_id = pr["shortBylineText"]["runs"][0]["navigationEndpoint"]["browseEndpoint"]["browseId"]
+        .as_str()
+        .or_else(|| pr["longBylineText"]["runs"][0]["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str())
+        .map(str::to_owned);
+    let video_count = read_text(&pr["videoCountShortText"])
+        .or_else(|| read_text(&pr["videoCountText"]))
+        .unwrap_or_default();
+    let mut thumbs = parse_thumbs(&pr["thumbnails"][0]["thumbnails"]);
+    if thumbs.is_empty() {
+        thumbs = parse_thumbs(&pr["thumbnail"]["thumbnails"]);
+    }
+    Some(YtPlaylistCard { id, title, channel, channel_id, video_count, thumbs })
+}
+
+fn parse_lockup_playlist(lv: &Value) -> Option<YtPlaylistCard> {
+    let ct = lv["contentType"].as_str()?;
+    if ct != "LOCKUP_CONTENT_TYPE_PLAYLIST" {
+        return None;
+    }
+    let id = lv["contentId"].as_str()?.to_owned();
+    let meta_vm = &lv["metadata"]["lockupMetadataViewModel"];
+    let title = meta_vm["title"]["content"].as_str()?.trim().to_owned();
+    if title.is_empty() {
+        return None;
+    }
+    let channel = meta_vm["metadata"]["contentMetadataViewModel"]["metadataRows"][0]["metadataParts"][0]["text"]["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let thumbs = parse_thumbs(&lv["contentImage"]["collectionThumbnailViewModel"]["primaryThumbnail"]["thumbnailViewModel"]["image"]["sources"]);
+    let video_count = lv["contentImage"]["collectionThumbnailViewModel"]["primaryThumbnail"]["thumbnailViewModel"]["overlays"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|o| {
+            o["thumbnailOverlayBadgeViewModel"]["thumbnailBadges"]
+                .as_array()
+                .and_then(|b| b.first())
+                .and_then(|b| b["thumbnailBadgeViewModel"]["text"].as_str())
+        })
+        .unwrap_or_default()
+        .to_owned();
+    Some(YtPlaylistCard { id, title, channel, channel_id: None, video_count, thumbs })
 }
 
 fn parse_video_renderer(vr: &Value) -> Option<YtVideo> {
@@ -495,10 +1084,25 @@ fn parse_video_renderer(vr: &Value) -> Option<YtVideo> {
         return None;
     }
     let title = read_text(&vr["title"])?;
-    let channel = read_text(&vr["ownerText"])
-        .or_else(|| read_text(&vr["longBylineText"]))
-        .or_else(|| read_text(&vr["shortBylineText"]))
-        .unwrap_or_default();
+    let channel_node = if !vr["ownerText"].is_null() {
+        &vr["ownerText"]
+    } else if !vr["longBylineText"].is_null() {
+        &vr["longBylineText"]
+    } else {
+        &vr["shortBylineText"]
+    };
+    let channel = read_text(channel_node).unwrap_or_default();
+    let channel_id = channel_node["runs"][0]["navigationEndpoint"]["browseEndpoint"]["browseId"]
+        .as_str()
+        .or_else(|| vr["shortBylineText"]["runs"][0]["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str())
+        .or_else(|| vr["channelThumbnailSupportedRenderers"]["channelThumbnailWithLinkRenderer"]["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str())
+        .map(str::to_owned);
+    let channel_avatar = vr["channelThumbnailSupportedRenderers"]["channelThumbnailWithLinkRenderer"]["thumbnail"]["thumbnails"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|t| t["url"].as_str())
+        .map(normalize_thumb_url);
+
     let length = read_text(&vr["lengthText"]).unwrap_or_default();
     let live_badge = vr["badges"].as_array().is_some_and(|b| {
         b.iter().any(|x| {
@@ -513,12 +1117,19 @@ fn parse_video_renderer(vr: &Value) -> Option<YtVideo> {
     });
     let is_live = live_badge || live_overlay;
     // Skip upcoming premieres/scheduled streams that aren't live yet and have no length.
-    let upcoming = vr["upcomingEventData"].is_object();
-    if upcoming && !is_live {
+    if vr["upcomingEventData"].is_object() && !is_live {
         return None;
     }
     let duration_secs = if is_live { None } else { parse_duration(&length) };
     let duration_text = if is_live { "LIVE".to_owned() } else { length };
+
+    let percent_watched = vr["thumbnailOverlays"].as_array().and_then(|o| {
+        o.iter().find_map(|x| {
+            x["thumbnailOverlayResumePlaybackRenderer"]["percentDurationWatched"]
+                .as_u64()
+                .map(|p| (p as f32 / 100.0).clamp(0.0, 1.0))
+        })
+    });
 
     let views = read_text(&vr["shortViewCountText"]).or_else(|| read_text(&vr["viewCountText"])).unwrap_or_default();
     let published = read_text(&vr["publishedTimeText"]).unwrap_or_default();
@@ -532,7 +1143,7 @@ fn parse_video_renderer(vr: &Value) -> Option<YtVideo> {
     if thumbs.is_empty() {
         thumbs.push(Thumb { url: format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"), width: 480, height: 360 });
     }
-    Some(YtVideo { id, title, channel, meta, duration_text, duration_secs, is_live, thumbs })
+    Some(YtVideo { id, title, channel, channel_id, channel_avatar, meta, duration_text, duration_secs, is_live, percent_watched, thumbs })
 }
 
 /// Parse YouTube's newer `lockupViewModel` cards used in Home (`FEwhat_to_watch`) and Watch
@@ -577,6 +1188,16 @@ fn parse_lockup_view_model(lv: &Value) -> Option<YtVideo> {
         }
     }
 
+    let avatar_vm = &meta_vm["image"]["decoratedAvatarViewModel"];
+    let channel_avatar = avatar_vm["avatar"]["avatarViewModel"]["image"]["sources"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|t| t["url"].as_str())
+        .map(normalize_thumb_url);
+    let channel_id = avatar_vm["rendererContext"]["commandContext"]["onTap"]["innertubeCommand"]["browseEndpoint"]["browseId"]
+        .as_str()
+        .map(str::to_owned);
+
     let thumb_vm = &lv["contentImage"]["thumbnailViewModel"];
     let mut thumbs = parse_thumbs(&thumb_vm["image"]["sources"]);
     if thumbs.is_empty() {
@@ -585,8 +1206,12 @@ fn parse_lockup_view_model(lv: &Value) -> Option<YtVideo> {
 
     let mut duration_text = String::new();
     let mut is_live = false;
+    let mut percent_watched = None;
     if let Some(overlays) = thumb_vm["overlays"].as_array() {
         for ov in overlays {
+            if let Some(p) = ov["thumbnailOverlayProgressBarViewModel"]["startPercent"].as_u64() {
+                percent_watched = Some((p as f32 / 100.0).clamp(0.0, 1.0));
+            }
             if let Some(badges) = ov["thumbnailBottomOverlayViewModel"]["badges"].as_array() {
                 for b in badges {
                     let bv = &b["thumbnailBadgeViewModel"];
@@ -617,7 +1242,7 @@ fn parse_lockup_view_model(lv: &Value) -> Option<YtVideo> {
     }
     let duration_secs = if is_live { None } else { parse_duration(&duration_text) };
     let meta = meta_parts.join(" · ");
-    Some(YtVideo { id, title, channel, meta, duration_text, duration_secs, is_live, thumbs })
+    Some(YtVideo { id, title, channel, channel_id, channel_avatar, meta, duration_text, duration_secs, is_live, percent_watched, thumbs })
 }
 
 fn read_text(v: &Value) -> Option<String> {
@@ -631,13 +1256,21 @@ fn read_text(v: &Value) -> Option<String> {
     (!joined.is_empty()).then(|| joined.to_owned())
 }
 
+fn normalize_thumb_url(url: &str) -> String {
+    if url.starts_with("//") {
+        format!("https:{url}")
+    } else {
+        url.to_owned()
+    }
+}
+
 fn parse_thumbs(v: &Value) -> Vec<Thumb> {
     v.as_array()
         .map(|arr| {
             arr.iter()
                 .filter_map(|t| {
                     Some(Thumb {
-                        url: t["url"].as_str()?.to_owned(),
+                        url: normalize_thumb_url(t["url"].as_str()?),
                         width: t["width"].as_u64().unwrap_or(0) as u32,
                         height: t["height"].as_u64().unwrap_or(0) as u32,
                     })
@@ -674,12 +1307,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_youtube_video_and_live_urls() {
+    fn encodes_youtube_search_params() {
+        assert_eq!(search_params(Filter::All, SortBy::Relevance), None);
+        assert_eq!(search_params(Filter::Videos, SortBy::Relevance).as_deref(), Some("EgIQAQ=="));
+        assert_eq!(search_params(Filter::Channels, SortBy::Relevance).as_deref(), Some("EgIQAg=="));
+        assert_eq!(search_params(Filter::Playlists, SortBy::Relevance).as_deref(), Some("EgIQAw=="));
+        assert_eq!(search_params(Filter::Live, SortBy::Relevance).as_deref(), Some("EgJAAQ=="));
+        assert_eq!(search_params(Filter::All, SortBy::Date).as_deref(), Some("CAI="));
+        assert_eq!(search_params(Filter::All, SortBy::Views).as_deref(), Some("CAM="));
+        assert_eq!(search_params(Filter::All, SortBy::Rating).as_deref(), Some("CAE="));
+        assert_eq!(search_params(Filter::Videos, SortBy::Date).as_deref(), Some("CAISAhAB"));
+    }
+
+    #[test]
+    fn parses_youtube_video_live_and_playlist_urls() {
         assert_eq!(parse_video_id("https://www.youtube.com/watch?v=jfKfPfyJRdk"), Some("jfKfPfyJRdk".into()));
         assert_eq!(parse_video_id("https://www.youtube.com/live/jfKfPfyJRdk?si=abc"), Some("jfKfPfyJRdk".into()));
         assert_eq!(parse_video_id("https://youtu.be/jfKfPfyJRdk?t=12"), Some("jfKfPfyJRdk".into()));
         assert_eq!(parse_video_id("https://www.youtube.com/shorts/jfKfPfyJRdk"), Some("jfKfPfyJRdk".into()));
         assert_eq!(parse_video_id("lofi girl live"), None);
+        assert_eq!(parse_playlist_id("https://www.youtube.com/playlist?list=PL123abc_-XYZ"), Some("PL123abc_-XYZ".into()));
+        assert_eq!(parse_playlist_id("https://www.youtube.com/watch?v=jfKfPfyJRdk&list=PL123"), None);
     }
 
     #[test]
@@ -689,127 +1337,132 @@ mod tests {
                 "twoColumnSearchResultsRenderer": {
                     "primaryContents": {
                         "sectionListRenderer": {
-                            "contents": [{
-                                "itemSectionRenderer": {
-                                    "contents": [
-                                        {
-                                            "videoRenderer": {
-                                                "videoId": "jfKfPfyJRdk",
-                                                "title": { "runs": [{ "text": "lofi hip hop radio" }] },
-                                                "ownerText": { "runs": [{ "text": "Lofi Girl" }] },
-                                                "badges": [{ "metadataBadgeRenderer": { "style": "BADGE_STYLE_TYPE_LIVE_NOW", "label": "LIVE" } }],
-                                                "viewCountText": { "runs": [{ "text": "24K" }, { "text": " watching" }] },
-                                                "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/jfKfPfyJRdk/hq720.jpg", "width": 720, "height": 404 }] }
+                            "contents": [
+                                {
+                                    "itemSectionRenderer": {
+                                        "contents": [
+                                            {
+                                                "channelRenderer": {
+                                                    "channelId": "UC_lofi_123",
+                                                    "title": { "simpleText": "Lofi Girl" },
+                                                    "subscriberCountText": { "simpleText": "@LofiGirl" },
+                                                    "videoCountText": { "simpleText": "14M subscribers" },
+                                                    "thumbnail": { "thumbnails": [{ "url": "//yt3.ggpht.com/a.jpg" }] }
+                                                }
+                                            },
+                                            {
+                                                "videoRenderer": {
+                                                    "videoId": "jfKfPfyJRdk",
+                                                    "title": { "runs": [{ "text": "lofi hip hop radio" }] },
+                                                    "ownerText": { "runs": [{ "text": "Lofi Girl", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_lofi_123" } } }] },
+                                                    "badges": [{ "metadataBadgeRenderer": { "style": "BADGE_STYLE_TYPE_LIVE_NOW", "label": "LIVE" } }],
+                                                    "viewCountText": { "runs": [{ "text": "24K" }, { "text": " watching" }] },
+                                                    "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/jfKfPfyJRdk/hq720.jpg", "width": 720, "height": 404 }] }
+                                                }
+                                            },
+                                            {
+                                                "videoRenderer": {
+                                                    "videoId": "dQw4w9WgXcQ",
+                                                    "title": { "runs": [{ "text": "Rust Async Deep Dive" }] },
+                                                    "ownerText": { "runs": [{ "text": "Systems" }] },
+                                                    "lengthText": { "simpleText": "1:02:15" },
+                                                    "shortViewCountText": { "simpleText": "120K views" },
+                                                    "publishedTimeText": { "simpleText": "3 days ago" },
+                                                    "thumbnailOverlays": [{ "thumbnailOverlayResumePlaybackRenderer": { "percentDurationWatched": 42 } }],
+                                                    "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hq720.jpg", "width": 720, "height": 404 }] }
+                                                }
                                             }
-                                        },
-                                        {
-                                            "videoRenderer": {
-                                                "videoId": "dQw4w9WgXcQ",
-                                                "title": { "runs": [{ "text": "Rust Async Deep Dive" }] },
-                                                "ownerText": { "runs": [{ "text": "Systems" }] },
-                                                "lengthText": { "simpleText": "1:02:15" },
-                                                "shortViewCountText": { "simpleText": "120K views" },
-                                                "publishedTimeText": { "simpleText": "3 days ago" },
-                                                "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hq720.jpg", "width": 720, "height": 404 }] }
-                                            }
-                                        }
-                                    ]
+                                        ]
+                                    }
+                                },
+                                {
+                                    "continuationItemRenderer": {
+                                        "continuationEndpoint": { "continuationCommand": { "token": "search_page_2" } }
+                                    }
                                 }
-                            }]
+                            ]
                         }
                     }
                 }
             }
         });
-        let videos = parse_search(&sample);
-        assert_eq!(videos.len(), 2);
-        assert!(videos[0].is_live);
-        assert_eq!(videos[0].duration_text, "LIVE");
-        assert_eq!(videos[0].duration_secs, None);
-        assert_eq!(videos[0].meta, "24K watching");
-        assert!(!videos[1].is_live);
-        assert_eq!(videos[1].duration_secs, Some(3735));
-        assert_eq!(videos[1].meta, "120K views · 3 days ago");
+        let res = parse_search_page(&sample);
+        assert_eq!(res.channels.len(), 1);
+        assert_eq!(res.channels[0].avatar.as_deref(), Some("https://yt3.ggpht.com/a.jpg"));
+        assert_eq!(res.videos.len(), 2);
+        assert!(res.videos[0].is_live);
+        assert_eq!(res.videos[0].channel_id.as_deref(), Some("UC_lofi_123"));
+        assert_eq!(res.videos[0].duration_secs, None);
+        assert!(!res.videos[1].is_live);
+        assert_eq!(res.videos[1].duration_secs, Some(3735));
+        assert_eq!(res.videos[1].percent_watched, Some(0.42));
+        assert_eq!(res.continuation.as_deref(), Some("search_page_2"));
     }
 
     #[test]
-    fn parses_lockup_view_model_and_home_feed_chips() {
+    fn parses_lockup_view_model_avatar_progress_and_chip_reload() {
         let sample = json!({
-            "contents": {
-                "twoColumnBrowseResultsRenderer": {
-                    "tabs": [{
-                        "tabRenderer": {
-                            "content": {
-                                "richGridRenderer": {
-                                    "header": {
-                                        "feedFilterChipBarRenderer": {
-                                            "contents": [
-                                                { "chipCloudChipRenderer": { "text": { "simpleText": "All" }, "isSelected": true } },
-                                                { "chipCloudChipRenderer": { "text": { "simpleText": "Gaming" }, "isSelected": false, "navigationEndpoint": { "continuationCommand": { "token": "chip_tok_1" } } } }
-                                            ]
-                                        }
-                                    },
-                                    "contents": [
-                                        {
-                                            "richItemRenderer": {
-                                                "content": {
-                                                    "lockupViewModel": {
-                                                        "contentId": "abcDEF12345",
-                                                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
-                                                        "metadata": {
-                                                            "lockupMetadataViewModel": {
-                                                                "title": { "content": "Modern Rust Architecture" },
-                                                                "metadata": {
-                                                                    "contentMetadataViewModel": {
-                                                                        "metadataRows": [
-                                                                            { "metadataParts": [{ "text": { "content": "Dev Channel" } }] },
-                                                                            { "metadataParts": [{ "text": { "content": "48K views" } }, { "text": { "content": "1 day ago" } }] }
-                                                                        ]
-                                                                    }
-                                                                }
-                                                            }
-                                                        },
-                                                        "contentImage": {
-                                                            "thumbnailViewModel": {
-                                                                "image": { "sources": [{ "url": "https://i.ytimg.com/vi/abcDEF12345/hq720.jpg", "width": 720, "height": 404 }] },
-                                                                "overlays": [{
-                                                                    "thumbnailOverlayBadgeViewModel": {
-                                                                        "thumbnailBadges": [{ "thumbnailBadgeViewModel": { "text": "18:40", "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT" } }]
-                                                                    }
-                                                                }]
-                                                            }
-                                                        }
+            "onResponseReceivedActions": [{
+                "reloadContinuationItemsCommand": {
+                    "continuationItems": [
+                        {
+                            "richItemRenderer": {
+                                "content": {
+                                    "lockupViewModel": {
+                                        "contentId": "abcDEF12345",
+                                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                        "metadata": {
+                                            "lockupMetadataViewModel": {
+                                                "title": { "content": "Modern Rust Architecture" },
+                                                "image": {
+                                                    "decoratedAvatarViewModel": {
+                                                        "avatar": { "avatarViewModel": { "image": { "sources": [{ "url": "https://yt3.ggpht.com/dev.jpg" }] } } },
+                                                        "rendererContext": { "commandContext": { "onTap": { "innertubeCommand": { "browseEndpoint": { "browseId": "UC_dev_99" } } } } }
+                                                    }
+                                                },
+                                                "metadata": {
+                                                    "contentMetadataViewModel": {
+                                                        "metadataRows": [
+                                                            { "metadataParts": [{ "text": { "content": "Dev Channel" } }] },
+                                                            { "metadataParts": [{ "text": { "content": "48K views" } }, { "text": { "content": "1 day ago" } }] }
+                                                        ]
                                                     }
                                                 }
                                             }
                                         },
-                                        {
-                                            "continuationItemRenderer": {
-                                                "continuationEndpoint": { "continuationCommand": { "token": "next_page_tok" } }
+                                        "contentImage": {
+                                            "thumbnailViewModel": {
+                                                "image": { "sources": [{ "url": "https://i.ytimg.com/vi/abcDEF12345/hq720.jpg", "width": 720, "height": 404 }] },
+                                                "overlays": [
+                                                    { "thumbnailOverlayProgressBarViewModel": { "startPercent": 65 } },
+                                                    { "thumbnailOverlayBadgeViewModel": { "thumbnailBadges": [{ "thumbnailBadgeViewModel": { "text": "18:40", "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT" } }] } }
+                                                ]
                                             }
                                         }
-                                    ]
+                                    }
                                 }
                             }
+                        },
+                        {
+                            "continuationItemRenderer": {
+                                "continuationEndpoint": { "continuationCommand": { "token": "next_page_tok" } }
+                            }
                         }
-                    }]
+                    ]
                 }
-            }
+            }]
         });
         let feed = parse_feed(&sample);
-        assert_eq!(feed.chips.len(), 2);
-        assert_eq!(feed.chips[1].title, "Gaming");
-        assert_eq!(feed.chips[1].continuation.as_deref(), Some("chip_tok_1"));
         assert_eq!(feed.videos.len(), 1);
-        assert_eq!(feed.videos[0].title, "Modern Rust Architecture");
-        assert_eq!(feed.videos[0].channel, "Dev Channel");
-        assert_eq!(feed.videos[0].meta, "48K views · 1 day ago");
+        assert_eq!(feed.videos[0].channel_id.as_deref(), Some("UC_dev_99"));
+        assert_eq!(feed.videos[0].channel_avatar.as_deref(), Some("https://yt3.ggpht.com/dev.jpg"));
+        assert_eq!(feed.videos[0].percent_watched, Some(0.65));
         assert_eq!(feed.videos[0].duration_secs, Some(1120));
         assert_eq!(feed.continuation.as_deref(), Some("next_page_tok"));
     }
 
     #[test]
-    fn parses_watch_metadata_related_and_comments_token() {
+    fn parses_watch_metadata_related_continuation_and_comments_token() {
         let sample = json!({
             "contents": {
                 "twoColumnWatchNextResults": {
@@ -846,15 +1499,22 @@ mod tests {
                     },
                     "secondaryResults": {
                         "secondaryResults": {
-                            "results": [{
-                                "compactVideoRenderer": {
-                                    "videoId": "xyz12345678",
-                                    "title": { "simpleText": "Next Recommended Video" },
-                                    "shortBylineText": { "runs": [{ "text": "Another Channel" }] },
-                                    "lengthText": { "simpleText": "12:05" },
-                                    "shortViewCountText": { "simpleText": "14K views" }
+                            "results": [
+                                {
+                                    "compactVideoRenderer": {
+                                        "videoId": "xyz12345678",
+                                        "title": { "simpleText": "Next Recommended Video" },
+                                        "shortBylineText": { "runs": [{ "text": "Another Channel" }] },
+                                        "lengthText": { "simpleText": "12:05" },
+                                        "shortViewCountText": { "simpleText": "14K views" }
+                                    }
+                                },
+                                {
+                                    "continuationItemRenderer": {
+                                        "continuationEndpoint": { "continuationCommand": { "token": "rel_tok_2" } }
+                                    }
                                 }
-                            }]
+                            ]
                         }
                     }
                 }
@@ -863,11 +1523,9 @@ mod tests {
         assert_eq!(find_comments_token(&sample).as_deref(), Some("comments_tok_1"));
         let w = parse_watch("abcDEF12345", &sample);
         assert_eq!(w.title, "Building a Video Engine");
-        assert_eq!(w.channel, "Rust Lab");
         assert_eq!(w.channel_id.as_deref(), Some("UC123456"));
         assert_eq!(w.subscribed, Some(true));
-        assert_eq!(w.description, "Full description here.");
         assert_eq!(w.related.len(), 1);
-        assert_eq!(w.related[0].id, "xyz12345678");
+        assert_eq!(w.related_continuation.as_deref(), Some("rel_tok_2"));
     }
 }

@@ -566,11 +566,16 @@ impl Api {
             return self.call_youtube_signed_in(endpoint, body).await;
         }
         const YOUTUBE: &str = "https://www.youtube.com";
-        const VERSION: &str = "2.20261006.01.00";
+        const VERSION: &str = crate::youtube::WEB_VERSION;
         anyhow::ensure!(!self.unavailable.load(Relaxed), Unavailable);
         let locale = self.locale();
-        body["context"] = json!({ "client": { "clientName": "WEB", "clientVersion": VERSION, "hl": locale.hl, "gl": locale.gl } });
-        let resp = crate::proxy::http()
+        let visitor = self.web.lock().await.as_ref().map(|w| w.visitor_data.clone()).unwrap_or_default();
+        let mut client = json!({ "clientName": "WEB", "clientVersion": VERSION, "hl": locale.hl, "gl": locale.gl });
+        if !visitor.is_empty() {
+            client["visitorData"] = json!(visitor);
+        }
+        body["context"] = json!({ "client": client });
+        let mut req = crate::proxy::http()
             .post(format!("{YOUTUBE}/youtubei/v1/{endpoint}?prettyPrint=false"))
             .header("User-Agent", webmusic::UA)
             .header("Origin", YOUTUBE)
@@ -578,10 +583,11 @@ impl Api {
             .header("X-YouTube-Client-Name", "1")
             .header("X-YouTube-Client-Version", VERSION)
             .header("Cookie", CONSENT)
-            .timeout(Duration::from_secs(15))
-            .json(&body)
-            .send()
-            .await?;
+            .timeout(Duration::from_secs(15));
+        if !visitor.is_empty() {
+            req = req.header("X-Goog-Visitor-Id", &visitor);
+        }
+        let resp = req.json(&body).send().await?;
         let status = resp.status();
         let text = resp.text().await?;
         if !status.is_success() {
@@ -595,14 +601,18 @@ impl Api {
     /// way its web client does: for what only youtube.com answers.
     pub async fn call_youtube_signed_in(&self, endpoint: &str, mut body: Value) -> anyhow::Result<Value> {
         const YOUTUBE: &str = "https://www.youtube.com";
-        const VERSION: &str = "2.20251120.01.00";
+        const VERSION: &str = crate::youtube::WEB_VERSION;
         anyhow::ensure!(!self.unavailable.load(Relaxed), Unavailable);
         self.wait_if_paused().await;
         self.take_in_replaced();
         let account = self.account().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
         let locale = self.locale();
-        body["context"] = json!({ "client": { "clientName": "WEB", "clientVersion": VERSION, "hl": locale.hl, "gl": locale.gl } });
-        let req = crate::proxy::http()
+        let mut client = json!({ "clientName": "WEB", "clientVersion": VERSION, "hl": locale.hl, "gl": locale.gl });
+        if let Some(visitor) = account.visitor_data.as_deref().filter(|v| !v.is_empty()) {
+            client["visitorData"] = json!(visitor);
+        }
+        body["context"] = json!({ "client": client });
+        let mut req = crate::proxy::http()
             .post(format!("{YOUTUBE}/youtubei/v1/{endpoint}?prettyPrint=false"))
             .header("User-Agent", webmusic::UA)
             .header("Origin", YOUTUBE)
@@ -611,6 +621,9 @@ impl Api {
             .header("X-YouTube-Client-Name", "1")
             .header("X-YouTube-Client-Version", VERSION)
             .timeout(Duration::from_secs(15));
+        if let Some(visitor) = account.visitor_data.as_deref().filter(|v| !v.is_empty()) {
+            req = req.header("X-Goog-Visitor-Id", visitor);
+        }
         let resp = account.sign(req, YOUTUBE)?.json(&body).send().await.map_err(sent)?;
         self.keep(&account, resp.headers().get_all("set-cookie").iter().filter_map(|c| c.to_str().ok()));
         let status = resp.status();

@@ -2000,6 +2000,9 @@ impl App {
         if self.page == Page::Home {
             self.home_stale = true;
         }
+        if self.page == Page::YouTube {
+            self.yt.refresh_active(&self.backend, self.logged_in);
+        }
         let changed = self.page_changed;
         self.page_loaded();
         self.page_changed = changed;
@@ -3141,10 +3144,22 @@ impl eframe::App for App {
         if np > 0.001 {
             theme::set_mode(&ctx, false);
             nowplaying::overlay(self, &ctx, now);
+        } else if self.fullscreen && self.video_full && self.youtube_watch_open() {
+            if let Some(track) = self.current().cloned() {
+                theme::set_mode(&ctx, false);
+                egui::Area::new(egui::Id::unique("yt-video-fullscreen"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(screen.min)
+                    .show(&ctx, |ui| {
+                        ui.set_clip_rect(screen);
+                        nowplaying::video_fullscreen(self, ui, screen, &track, now);
+                    });
+            }
         } else if !self.youtube_watch_open() && (self.cover_clip.is_some() || self.video.is_some()) {
             // Neither Now playing nor the YouTube watch page is showing video.
             self.drop_cover_clip(now);
             self.video = None;
+            self.video_spec = None;
             self.video_frame = None;
             self.glow = None;
             self.restore_art();

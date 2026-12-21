@@ -1786,7 +1786,7 @@ fn seek_line(app: &mut App, ui: &mut Ui, hit: Rect, id: egui::Id, (pos, total): 
 /// Full screen with just the video, on black, as on YouTube: the song's title and the
 /// controls come up while the pointer moves, and go, the pointer with them, once it has
 /// been still a moment away from them. A click plays or pauses, a double-click leaves.
-fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Track, now: f64) {
+pub(super) fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Track, now: f64) {
     let ctx = ui.ctx().clone();
     ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
     let frame = video_frame(app, &ctx, track);

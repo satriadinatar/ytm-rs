@@ -1518,16 +1518,17 @@ fn parse_artist_releases(v: &Value, current: Option<&str>) -> anyhow::Result<Art
 /// holds the token for it. `None`: the song has comments turned off (the tab is then just
 /// a message) or has no such tab.
 pub async fn comments(api: &Api, video_id: &str, auth: bool) -> anyhow::Result<Option<Value>> {
-    let watch = api.call("next", json!({ "videoId": video_id }), auth).await?;
-    let tabs = &watch["contents"]["singleColumnMusicWatchNextResultsRenderer"]["tabbedRenderer"]["watchNextTabbedResultsRenderer"]["tabs"];
-    let mut tabs = tabs.as_array().into_iter().flatten();
-    // By its title in English; in another language by its content: Up next holds the
-    // queue, Lyrics and Related are pages of their own, Comments a list loaded later.
-    let tab = tabs.clone().find(|t| t["tabRenderer"]["title"] == "Comments").or_else(|| tabs.find(|t| !t["tabRenderer"]["content"]["sectionListRenderer"].is_null()));
-    if let Some(token) = tab.and_then(|t| first_string(&t["tabRenderer"]["content"], "continuation")) {
-        return api.call("next", json!({ "continuation": token }), auth).await.map(Some);
+    if let Ok(watch) = api.call("next", json!({ "videoId": video_id }), auth).await {
+        let tabs = &watch["contents"]["singleColumnMusicWatchNextResultsRenderer"]["tabbedRenderer"]["watchNextTabbedResultsRenderer"]["tabs"];
+        let mut tabs = tabs.as_array().into_iter().flatten();
+        // By its title in English; in another language by its content: Up next holds the
+        // queue, Lyrics and Related are pages of their own, Comments a list loaded later.
+        let tab = tabs.clone().find(|t| t["tabRenderer"]["title"] == "Comments").or_else(|| tabs.find(|t| !t["tabRenderer"]["content"]["sectionListRenderer"].is_null()));
+        if let Some(token) = tab.and_then(|t| first_string(&t["tabRenderer"]["content"], "continuation")) {
+            return api.call("next", json!({ "continuation": token }), auth).await.map(Some);
+        }
     }
-    // Non-music YouTube videos often omit the Comments tab on music.youtube.com;
+    // Non-music YouTube videos often omit the Comments tab or fail on music.youtube.com;
     // fall back to www.youtube.com/next, whose comments format is identical.
     crate::youtube::comments_first_page(api, video_id, auth).await
 }

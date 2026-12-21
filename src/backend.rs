@@ -147,11 +147,18 @@ pub enum Req {
     /// A video's stream, for showing it: the tallest at most `max_height`.
     VideoStream { video_id: String, max_height: u32, allow_60fps: bool },
     /// Full YouTube search (`www.youtube.com/youtubei/v1/search`), separate from Music.
-    YouTubeSearch { query: String, filter: crate::youtube::Filter },
-    /// YouTube Home (`FEwhat_to_watch`), Subscriptions (`FEsubscriptions`), or History (`FEhistory`).
+    YouTubeSearch { query: String, filter: crate::youtube::Filter, sort: crate::youtube::SortBy, continuation: Option<String>, append: bool },
+    /// YouTube Home (`FEwhat_to_watch`), Subscriptions (`FEsubscriptions`), History (`FEhistory`),
+    /// Watch Later (`VLWL`), or Liked Videos (`VLLL`).
     YouTubeFeed { kind: crate::youtube::FeedKind, continuation: Option<String>, append: bool },
     /// Watch-page metadata (channel, description, subscribe state) and recommended videos.
     YouTubeWatch { video_id: String },
+    /// Next page (or chip filter) of Up Next / Recommended videos on the Watch page.
+    YouTubeRelatedMore { video_id: String, continuation: String },
+    /// Full YouTube channel page (header, tabs, videos, playlists).
+    YouTubeChannel { channel_id: String, params: Option<String>, continuation: Option<String>, append: bool },
+    /// Full YouTube playlist page (header, videos, paging).
+    YouTubePlaylist { playlist_id: String, continuation: Option<String>, append: bool },
     /// Resolve a pasted YouTube URL or video ID to play (and optionally pop straight into PiP).
     YouTubeOpen { video_id: String, pip: bool },
     /// Play a live YouTube HLS stream (muxed MPEG-TS audio + H.264 video).
@@ -248,8 +255,8 @@ impl Req {
             Req::PlayCollection { .. } => crate::tr!("settings-playback"),
             Req::Play { .. } | Req::PlayLive { .. } => crate::tr!("settings-playback"),
             Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } => crate::tr!("settings-playback"),
-            Req::VideoStream { .. } | Req::MusicVideo(_) | Req::YouTubeOpen { .. } | Req::YouTubeWatch { .. } => crate::tr!("ui-video"),
-            Req::YouTubeSearch { .. } | Req::YouTubeFeed { .. } => crate::tr!("nav-youtube"),
+            Req::VideoStream { .. } | Req::MusicVideo(_) | Req::YouTubeOpen { .. } | Req::YouTubeWatch { .. } | Req::YouTubeRelatedMore { .. } => crate::tr!("ui-video"),
+            Req::YouTubeSearch { .. } | Req::YouTubeFeed { .. } | Req::YouTubeChannel { .. } | Req::YouTubePlaylist { .. } => crate::tr!("nav-youtube"),
             Req::Canvas(_) => crate::tr!("settings-animated-covers"),
             Req::Like { .. } | Req::LikeMany { .. } | Req::UnlikeBoth { .. } => crate::tr!("ui-like"),
             Req::Dislike { .. } => crate::tr!("ui-dislike-song"),
@@ -278,7 +285,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Suggestions { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::Lyrics { .. } | Req::Segments { .. } | Req::Heatmap { .. } | Req::HookPreview { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::SongAlbum(_) | Req::YouTubeWatch { .. })
+        matches!(self, Req::Suggest { .. } | Req::Suggestions { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::Lyrics { .. } | Req::Segments { .. } | Req::Heatmap { .. } | Req::HookPreview { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::SongAlbum(_) | Req::YouTubeWatch { .. } | Req::YouTubeRelatedMore { .. })
     }
 }
 
@@ -630,10 +637,13 @@ pub enum Resp {
     SearchMore { query: String, scope: ytm::Scope, section: SearchSection, token: String, tracks: Vec<Track>, continuation: Option<String> },
     /// `None`: this video can't be shown; the picture stays.
     VideoStream { video_id: String, max_height: u32, allow_60fps: bool, stream: Option<innertube::VideoStream> },
-    YouTubeSearch { query: String, filter: crate::youtube::Filter, results: Vec<crate::youtube::YtVideo>, failed: bool },
+    YouTubeSearch { query: String, filter: crate::youtube::Filter, sort: crate::youtube::SortBy, append: bool, result: crate::youtube::YtSearchResult, failed: bool },
     YouTubeFeed { kind: crate::youtube::FeedKind, continuation: Option<String>, append: bool, feed: crate::youtube::YtFeed, failed: bool },
     YouTubeWatch { video_id: String, watch: Option<crate::youtube::YtWatch> },
-    YouTubeOpen { video: crate::youtube::YtVideo, pip: bool },
+    YouTubeRelatedMore { video_id: String, videos: Vec<crate::youtube::YtVideo>, continuation: Option<String>, failed: bool },
+    YouTubeChannel { channel_id: String, params: Option<String>, append: bool, page: Option<crate::youtube::YtChannelPage>, failed: bool },
+    YouTubePlaylist { playlist_id: String, append: bool, page: Option<crate::youtube::YtPlaylistPage>, failed: bool },
+    YouTubeOpen { video: Option<crate::youtube::YtVideo>, pip: bool, error: Option<String> },
     /// A live stream's audio is running and its video hub is ready to attach a `video::Player`.
     LiveReady { video_id: String, generation: u64 },
     /// `clip`: the HLS playlist of the song's animated cover; `None`: it has none.
@@ -1616,11 +1626,23 @@ impl Backend {
             _ => None,
         };
         let yt_search = match &req {
-            Req::YouTubeSearch { query, filter } => Some((query.clone(), *filter)),
+            Req::YouTubeSearch { query, filter, sort, append, .. } => Some((query.clone(), *filter, *sort, *append)),
             _ => None,
         };
         let yt_feed = match &req {
             Req::YouTubeFeed { kind, continuation, append } => Some((*kind, continuation.clone(), *append)),
+            _ => None,
+        };
+        let yt_channel = match &req {
+            Req::YouTubeChannel { channel_id, params, append, .. } => Some((channel_id.clone(), params.clone(), *append)),
+            _ => None,
+        };
+        let yt_playlist = match &req {
+            Req::YouTubePlaylist { playlist_id, append, .. } => Some((playlist_id.clone(), *append)),
+            _ => None,
+        };
+        let yt_open = match &req {
+            Req::YouTubeOpen { pip, .. } => Some(*pip),
             _ => None,
         };
         let kept = match &req {
@@ -1709,15 +1731,35 @@ impl Backend {
             let radio_failed = radio_ask.filter(|_| !matches!(resp, Some(Resp::Radio { .. })));
             let yt_failed = yt_search.filter(|_| !matches!(resp, Some(Resp::YouTubeSearch { .. })));
             let yt_feed_failed = yt_feed.filter(|_| !matches!(resp, Some(Resp::YouTubeFeed { .. })));
-            if resp.is_some() || kept.is_some() || radio_failed.is_some() || yt_failed.is_some() || yt_feed_failed.is_some() {
+            let yt_channel_failed = yt_channel.filter(|_| !matches!(resp, Some(Resp::YouTubeChannel { .. })));
+            let yt_playlist_failed = yt_playlist.filter(|_| !matches!(resp, Some(Resp::YouTubePlaylist { .. })));
+            let yt_open_failed = yt_open.filter(|_| !matches!(resp, Some(Resp::YouTubeOpen { .. })));
+            if resp.is_some()
+                || kept.is_some()
+                || radio_failed.is_some()
+                || yt_failed.is_some()
+                || yt_feed_failed.is_some()
+                || yt_channel_failed.is_some()
+                || yt_playlist_failed.is_some()
+                || yt_open_failed.is_some()
+            {
                 if let Some(resp) = resp {
                     let _ = this.tx.send(resp);
                 }
-                if let Some((query, filter)) = yt_failed {
-                    let _ = this.tx.send(Resp::YouTubeSearch { query, filter, results: Vec::new(), failed: true });
+                if let Some((query, filter, sort, append)) = yt_failed {
+                    let _ = this.tx.send(Resp::YouTubeSearch { query, filter, sort, append, result: Default::default(), failed: true });
                 }
                 if let Some((kind, continuation, append)) = yt_feed_failed {
                     let _ = this.tx.send(Resp::YouTubeFeed { kind, continuation, append, feed: Default::default(), failed: true });
+                }
+                if let Some((channel_id, params, append)) = yt_channel_failed {
+                    let _ = this.tx.send(Resp::YouTubeChannel { channel_id, params, append, page: None, failed: true });
+                }
+                if let Some((playlist_id, append)) = yt_playlist_failed {
+                    let _ = this.tx.send(Resp::YouTubePlaylist { playlist_id, append, page: None, failed: true });
+                }
+                if let Some(pip) = yt_open_failed {
+                    let _ = this.tx.send(Resp::YouTubeOpen { video: None, pip, error: None });
                 }
                 if let Some(ask) = radio_failed {
                     let _ = this.tx.send(Resp::RadioFailed { ask });
@@ -2186,13 +2228,23 @@ impl Backend {
                         }
                     }
                 }
-                Req::YouTubeSearch { query, filter } => {
-                    let results = crate::youtube::search(&self.http(), &query, filter, api.locale()).await?;
-                    Resp::YouTubeSearch { query, filter, results, failed: false }
+                Req::YouTubeSearch { query, filter, sort, continuation, append } => {
+                    match crate::youtube::search_page(api, &query, filter, sort, continuation.as_deref(), me).await {
+                        Ok(result) => Resp::YouTubeSearch { query, filter, sort, append, result, failed: false },
+                        Err(e) => {
+                            log::warn!("youtube search '{query}': {e:#}");
+                            Resp::YouTubeSearch { query, filter, sort, append, result: Default::default(), failed: true }
+                        }
+                    }
                 }
                 Req::YouTubeFeed { kind, continuation, append } => {
-                    let feed = crate::youtube::feed(api, kind, continuation.as_deref(), me).await?;
-                    Resp::YouTubeFeed { kind, continuation, append, feed, failed: false }
+                    match crate::youtube::feed(api, kind, continuation.as_deref(), me).await {
+                        Ok(feed) => Resp::YouTubeFeed { kind, continuation, append, feed, failed: false },
+                        Err(e) => {
+                            log::warn!("youtube feed {kind:?}: {e:#}");
+                            Resp::YouTubeFeed { kind, continuation, append, feed: Default::default(), failed: true }
+                        }
+                    }
                 }
                 Req::YouTubeWatch { video_id } => {
                     let watch = crate::youtube::watch(api, &video_id, me).await;
@@ -2201,10 +2253,42 @@ impl Backend {
                     }
                     Resp::YouTubeWatch { video_id, watch: watch.ok() }
                 }
+                Req::YouTubeRelatedMore { video_id, continuation } => {
+                    match crate::youtube::related_more(api, &continuation, me).await {
+                        Ok((videos, next)) => Resp::YouTubeRelatedMore { video_id, videos, continuation: next, failed: false },
+                        Err(e) => {
+                            log::warn!("youtube related more {video_id}: {e:#}");
+                            Resp::YouTubeRelatedMore { video_id, videos: Vec::new(), continuation: None, failed: true }
+                        }
+                    }
+                }
+                Req::YouTubeChannel { channel_id, params, continuation, append } => {
+                    match crate::youtube::channel(api, &channel_id, params.as_deref(), continuation.as_deref(), me).await {
+                        Ok(page) => Resp::YouTubeChannel { channel_id, params, append, page: Some(page), failed: false },
+                        Err(e) => {
+                            log::warn!("youtube channel {channel_id}: {e:#}");
+                            Resp::YouTubeChannel { channel_id, params, append, page: None, failed: true }
+                        }
+                    }
+                }
+                Req::YouTubePlaylist { playlist_id, continuation, append } => {
+                    match crate::youtube::playlist(api, &playlist_id, continuation.as_deref(), me).await {
+                        Ok(page) => Resp::YouTubePlaylist { playlist_id, append, page: Some(page), failed: false },
+                        Err(e) => {
+                            log::warn!("youtube playlist {playlist_id}: {e:#}");
+                            Resp::YouTubePlaylist { playlist_id, append, page: None, failed: true }
+                        }
+                    }
+                }
                 Req::YouTubeOpen { video_id, pip } => {
                     let visitor = api.visitor_data(false).await.unwrap_or_default();
-                    let video = crate::youtube::lookup_video(&self.http(), &video_id, &visitor).await?;
-                    Resp::YouTubeOpen { video, pip }
+                    match crate::youtube::lookup_video(&self.http(), &video_id, &visitor).await {
+                        Ok(video) => Resp::YouTubeOpen { video: Some(video), pip, error: None },
+                        Err(e) => {
+                            log::warn!("youtube open {video_id}: {e:#}");
+                            Resp::YouTubeOpen { video: None, pip, error: Some(format!("{e:#}")) }
+                        }
+                    }
                 }
                 Req::VideoStream { video_id, max_height, allow_60fps } => {
                     let found = async { innertube::video_stream(&self.http(), &video_id, &api.visitor_data(false).await?, max_height.into(), allow_60fps).await }.await;

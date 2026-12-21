@@ -974,6 +974,31 @@ pub fn paint_cover_wide(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom
     cover_px_shown(ui, rect, thumbs, radius, zoom, px, true);
 }
 
+/// Lightweight 16:9 YouTube grid thumbnail: skips `maxresdefault` upgrades to save RAM and
+/// bandwidth when rendering long Home / Search / Channel feeds.
+pub fn paint_yt_thumb(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let px = fetch_px(((rect.width().max(rect.height()) * ui.ctx().pixels_per_point()) as u32).min(544));
+    ui.painter().rect_filled(rect, radius, theme::glass_panel(0.07));
+    let Some(t) = pick_thumb(thumbs, px) else {
+        icon_at(ui, rect.center(), icon::MUSIC, rect.width().min(rect.height()) * 0.3, theme::text_faint());
+        return;
+    };
+    let zoom_uv = |mut uv: Rect| {
+        if zoom > 1.0 {
+            let c = uv.center();
+            uv = Rect::from_center_size(c, uv.size() / zoom);
+        }
+        uv
+    };
+    let url = steady_url_for(ui.ctx(), &t.url, px, true);
+    remote_shown_with(ui, &url, rect, radius, Color32::WHITE, |size| {
+        zoom_uv(Thumb::wide_uv_for(size.x.round() as u32, size.y.round() as u32))
+    });
+}
+
 fn cover_px_shown(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32, px: u32, wide: bool) -> bool {
     if !ui.is_rect_visible(rect) {
         return true;

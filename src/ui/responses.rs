@@ -49,6 +49,15 @@ impl App {
                     self.left_at_end();
                     if self.repeats_one() {
                         self.play_current();
+                    } else if self.current_id().is_some_and(|id| self.is_youtube_playing(id)) {
+                        // Standalone YouTube autoplay: advance to the top unplayed recommendation.
+                        let cur_id = self.current_id().map(str::to_owned);
+                        if let Some(next_vid) = self.yt.next_autoplay_video(cur_id.as_deref()) {
+                            self.play_youtube(next_vid, false);
+                        } else {
+                            self.park_at_start();
+                            self.ended = true;
+                        }
                     } else {
                         let before = self.generation;
                         self.next();
@@ -312,8 +321,8 @@ impl App {
                     self.video = Some((video_id, Some(player)));
                 }
             }
-            Resp::YouTubeSearch { query, filter, results, failed } => {
-                self.yt.on_search(query, filter, results, failed);
+            Resp::YouTubeSearch { query, filter, sort, append, result, failed } => {
+                self.yt.on_search(query, filter, sort, append, result, failed);
             }
             Resp::YouTubeFeed { kind, continuation, append, feed, failed } => {
                 self.yt.on_feed(kind, continuation, append, feed, failed);
@@ -321,9 +330,23 @@ impl App {
             Resp::YouTubeWatch { video_id, watch } => {
                 self.yt.on_watch(video_id, watch);
             }
-            Resp::YouTubeOpen { video, pip } => {
+            Resp::YouTubeRelatedMore { video_id, videos, continuation, failed } => {
+                self.yt.on_related_more(video_id, videos, continuation, failed);
+            }
+            Resp::YouTubeChannel { channel_id, params, append, page, failed } => {
+                self.yt.on_channel(channel_id, params, append, page, failed);
+            }
+            Resp::YouTubePlaylist { playlist_id, append, page, failed } => {
+                self.yt.on_playlist(playlist_id, append, page, failed);
+            }
+            Resp::YouTubeOpen { video, pip, error } => {
                 self.yt.opening = false;
-                self.play_youtube(video, pip);
+                if let Some(video) = video {
+                    self.play_youtube(video, pip);
+                } else {
+                    let msg = error.unwrap_or_else(|| crate::tr!("yt-search-failed").to_owned());
+                    self.toast(msg);
+                }
             }
             Resp::Canvas { video_id, clip } => {
                 if let Some(c) = self.cover_clip.as_mut().filter(|c| c.id == video_id) {
@@ -846,6 +869,7 @@ impl App {
                 if let Some(a) = self.artist.as_mut().filter(|a| a.channel_id.as_deref() == Some(&channel_id)) {
                     a.subscribed = now;
                 }
+                self.yt.on_subscribed(&channel_id, Some(now));
                 // Library › Artists lists it now (or no longer).
                 if ok {
                     self.request_library();
