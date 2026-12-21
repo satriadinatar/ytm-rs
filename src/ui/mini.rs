@@ -661,13 +661,14 @@ pub struct Mini {
     drawer_up: bool,
     /// Collapsible Up Next drawer open in Video PiP mode.
     pip_up_next: bool,
+    /// True when the Video PiP Up Next accordion opens above the video (video stays pinned
+    /// near the taskbar, matching the YT Music mini strip).
+    pip_up_next_up: bool,
     /// Height (points) of the Video PiP Up Next drawer (persisted across restarts).
     pip_up_next_h: f32,
     /// Unexpanded Video PiP geometry saved when the Up Next drawer opens, so collapsing or
     /// switching back to the full window never leaks a lifted/expanded Y position.
     pip_anchor_place: Option<Place>,
-    /// How many points Video PiP was shifted upward to fit the drawer above the taskbar.
-    pip_lift: f32,
     /// Height (points) of the strip's drawer, updated when the user resizes it vertically.
     strip_drawer_h: f32,
     /// Font size (points) used in the strip's lyrics drawer.
@@ -782,13 +783,13 @@ impl Mini {
             drawer: StripDrawer::None,
             drawer_up: false,
             pip_up_next: false,
+            pip_up_next_up: false,
             pip_up_next_h: get("mini_pip_drawer_h")
                 .and_then(|v| v.parse::<f32>().ok())
                 .filter(|v| !v.is_nan())
                 .unwrap_or(UP_NEXT_H)
                 .clamp(DRAWER_MIN_H, DRAWER_MAX_H),
             pip_anchor_place: None,
-            pip_lift: 0.0,
             strip_drawer_h: get("mini_strip_drawer_h")
                 .and_then(|v| v.parse::<f32>().ok())
                 .filter(|v| !v.is_nan())
@@ -998,28 +999,33 @@ impl Mini {
             Rect::from_min_max(a.min / ppp, a.max / ppp)
         }));
         if next {
-            // Snapshot the collapsed video geometry before growing or lifting.
+            // Snapshot the collapsed video geometry before growing or moving.
             if let Some(p) = Place::current(ctx).map(clamp_size) {
                 self.pip_anchor_place = Some(p);
                 self.video_place = Some(p);
             }
             self.pip_up_next = true;
+            // Same accordion behavior as YT Music mini strip: open above when near the taskbar.
+            self.pip_up_next_up = outer.zip(area).is_some_and(|(o, a)| strip_opens_up(o, self.pip_up_next_h, a));
             let target_h = (cur.y + self.pip_up_next_h).min(VIDEO_MAX.y + DRAWER_MAX_H);
-            let mut lift = 0.0;
+            let added = (target_h - cur.y).max(0.0);
             if let (Some(o), Some(a)) = (outer, area) {
-                lift = lift_for(o, target_h - cur.y, a);
-                if lift > 0.0 {
-                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(o.min - vec2(0.0, lift)));
+                if self.pip_up_next_up {
+                    let top = (o.min.y - added).max(a.top());
+                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(o.min.x, top)));
+                } else {
+                    let lift = lift_for(o, added, a);
+                    if lift > 0.0 {
+                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(o.min - vec2(0.0, lift)));
+                    }
                 }
             }
-            self.pip_lift = lift;
-            // Video always stays on top; drawer extends underneath it.
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(VIDEO_MIN.x, VIDEO_MIN.y + DRAWER_MIN_H)));
             ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(vec2(VIDEO_MAX.x, VIDEO_MAX.y + DRAWER_MAX_H)));
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(cur.x, target_h)));
         } else {
             self.pip_up_next = false;
-            let lift = std::mem::take(&mut self.pip_lift);
+            let was_up = std::mem::take(&mut self.pip_up_next_up);
             let anchor = self.pip_anchor_place.take();
             let video_size = anchor.map_or_else(
                 || vec2(cur.x, (cur.y - self.pip_up_next_h).clamp(VIDEO_MIN.y, VIDEO_MAX.y)),
@@ -1032,13 +1038,16 @@ impl Mini {
                 self.video_place = Some(a);
                 let ppp = ctx.pixels_per_point();
                 if let Some(o) = outer {
-                    // Preserve user drag while drawer was open, only undoing the taskbar lift.
-                    let anchor_y = a.y / ppp - lift;
-                    let dragged = (o.min.x - a.x / ppp).abs() > 2.0 || (o.min.y - anchor_y).abs() > 2.0;
-                    if dragged {
-                        let y = o.min.y + lift;
+                    // Keep the video anchored at its exact original corner unless the user dragged it.
+                    let expected_y = if was_up { a.y / ppp - self.pip_up_next_h } else { a.y / ppp };
+                    let dragged = (o.min.x - a.x / ppp).abs() > 4.0 || (o.min.y - expected_y).abs() > 4.0;
+                    if dragged && was_up {
+                        let drop_y = (cur.y - video_size.y).max(0.0);
+                        let y = o.min.y + drop_y;
                         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(o.min.x, y)));
                         self.video_place = Some(Place { x: (o.min.x * ppp).round(), y: (y * ppp).round(), ..a });
+                    } else if dragged {
+                        self.video_place = Some(Place { x: (o.min.x * ppp).round(), y: (o.min.y * ppp).round(), ..a });
                     } else {
                         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(a.x / ppp, a.y / ppp)));
                     }
@@ -1067,7 +1076,7 @@ impl Mini {
         self.drawer = StripDrawer::None;
         self.drawer_up = false;
         self.pip_up_next = false;
-        self.pip_lift = 0.0;
+        self.pip_up_next_up = false;
         self.pip_anchor_place = None;
         self.up_next_lift = None;
         self.search_focus = false;
@@ -1373,18 +1382,17 @@ impl Mini {
                 self.up_next_lift = Some((offset, outer.min));
             }
         }
-        if !to_mini && video_active() && self.pip_up_next {
-            if let Some(anchor) = self.pip_anchor_place.take() {
-                self.video_place = Some(anchor);
-            }
-            self.pip_lift = 0.0;
+        if !to_mini && video_active() && self.pip_up_next
+            && let Some(anchor) = self.pip_anchor_place.take()
+        {
+            self.video_place = Some(anchor);
         }
         // The strip opens without its drawer, at its usual height.
         self.drawer = StripDrawer::None;
         self.drawer_up = false;
         self.pip_up_next = false;
+        self.pip_up_next_up = false;
         self.pip_anchor_place = None;
-        self.pip_lift = 0.0;
         self.search_focus = false;
         self.search_sel = None;
         #[cfg(windows)]
@@ -4019,8 +4027,16 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
     let ctx = ui.ctx().clone();
     let full = ctx.content_rect();
     let drawer_showing = app.mini.pip_up_next && full.height() > VIDEO_MIN.y + 40.0;
-    // Video Now Playing ALWAYS stays at the top; Up Next drawer always sits underneath it.
-    let (r, drawer_area) = if drawer_showing {
+    // Match YT Music mini strip: accordion opens ABOVE the video when near the taskbar,
+    // while `pip_anchor_place` keeps the video corner locked across open/close/expand.
+    let (r, drawer_area) = if drawer_showing && app.mini.pip_up_next_up {
+        let dh = (full.height() - VIDEO_MIN.y).min(app.mini.pip_up_next_h);
+        let split = full.top() + dh;
+        (
+            Rect::from_min_max(pos2(full.left(), split), full.max),
+            Some(Rect::from_min_max(full.min, pos2(full.right(), split))),
+        )
+    } else if drawer_showing {
         let dh = (full.height() - VIDEO_MIN.y).min(app.mini.pip_up_next_h);
         let split = full.bottom() - dh;
         (
@@ -4057,7 +4073,8 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
     ui.painter().rect_filled(full, 0.0, Color32::BLACK);
     if let Some(area) = drawer_area {
         ui.painter().rect_filled(area, 0.0, theme::panel(0.95));
-        ui.painter().line_segment([pos2(area.left(), area.top()), pos2(area.right(), area.top())], egui::Stroke::new(1.0, theme::glass(0.14)));
+        let sep_y = if app.mini.pip_up_next_up { area.bottom() } else { area.top() };
+        ui.painter().line_segment([pos2(area.left(), sep_y), pos2(area.right(), sep_y)], egui::Stroke::new(1.0, theme::glass(0.14)));
         pip_up_next_list(app, ui, area);
     }
     if !ctx.egui_wants_keyboard_input() {
@@ -4263,10 +4280,10 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
 
     // Bottom-right quick actions (Like / Dislike / Quality & Speed gear) above the seek bar.
     if r.width() >= 240.0 && let Some(t) = &track {
-        let by = r.bottom() - 22.0;
+        let by = r.bottom() - 24.0;
         let mut bx = r.right() - 20.0;
         let gear_c = pos2(bx, by);
-        let gear_resp = btn(ui, gear_c, 28.0, "gear", crate::tr!("settings-video-quality"));
+        let gear_resp = btn(ui, gear_c, 26.0, "gear", crate::tr!("settings-video-quality"));
         icon_at(ui, gear_c, icon::SETTINGS, 14.0, white);
         widgets::menu_popup(&gear_resp).align(egui::RectAlign::TOP_END).show(|ui| {
             widgets::menu_body(ui, 150.0);
@@ -4333,9 +4350,18 @@ fn pip_up_next_list(app: &mut App, ui: &mut Ui, area: Rect) {
     let cur_id = app.current_id().map(str::to_owned);
     let is_yt = cur_id.as_deref().is_some_and(|id| app.is_youtube_playing(id));
 
-    // Drawer header bar.
-    let hdr_h = 34.0;
-    let hdr = Rect::from_min_max(area.min, pos2(area.right(), area.top() + hdr_h));
+    // Header bar (compact, no oversized pill).
+    let up = app.mini.pip_up_next_up;
+    let handle_h = 6.0;
+    let (hdr_top, body_bottom, grip) = if up {
+        let g = Rect::from_min_max(area.min, pos2(area.right(), area.top() + handle_h));
+        (g.bottom(), area.bottom(), g)
+    } else {
+        let g = Rect::from_min_max(pos2(area.left(), area.bottom() - handle_h), area.max);
+        (area.top(), g.top(), g)
+    };
+    let hdr_h = 30.0;
+    let hdr = Rect::from_min_max(pos2(area.left(), hdr_top), pos2(area.right(), hdr_top + hdr_h));
     ui.painter().rect_filled(hdr, 0.0, theme::panel(0.98));
     ui.painter().line_segment([pos2(hdr.left(), hdr.bottom()), pos2(hdr.right(), hdr.bottom())], egui::Stroke::new(1.0, theme::glass(0.08)));
 
@@ -4351,37 +4377,52 @@ fn pip_up_next_list(app: &mut App, ui: &mut Ui, area: Rect) {
             crate::tr!("ui-up-next").to_owned()
         }
     };
-    let mut h_ui = ui.new_child(egui::UiBuilder::new().max_rect(hdr.shrink2(vec2(10.0, 4.0))));
+    let mut h_ui = ui.new_child(egui::UiBuilder::new().max_rect(hdr.shrink2(vec2(10.0, 2.0))));
     h_ui.horizontal_centered(|ui| {
-        ui.label(egui::RichText::new(count_text).font(theme::semibold(11.5)).color(theme::text()));
+        ui.label(egui::RichText::new(count_text).font(theme::semibold(11.5)).color(theme::text_dim()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if widgets::icon_button(ui, icon::X, 13.0, crate::tr!("ui-close"), false).clicked() {
+            let (xr, xresp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+            let xresp = named(xresp, crate::tr!("ui-close")).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if xresp.hovered() {
+                ui.painter().circle_filled(xr.center(), 11.0, theme::glass(0.14));
+            }
+            icon_at(ui, xr.center(), icon::X, 12.0, if xresp.hovered() { theme::text() } else { theme::text_dim() });
+            if xresp.clicked() {
                 app.mini.toggle_pip_up_next(ui.ctx());
             }
+            ui.add_space(6.0);
             if is_yt {
-                ui.add_space(4.0);
                 let ap = app.yt.autoplay;
-                let lbl = if ap {
-                    format!("{} ✓", crate::tr!("yt-autoplay"))
-                } else {
-                    crate::tr!("yt-autoplay").to_owned()
-                };
-                if widgets::pill(ui, &lbl, None, ap).clicked() {
+                let lbl = crate::tr!("yt-autoplay");
+                let fg = if ap { app.accent_color() } else { theme::text_dim() };
+                let g = widgets::galley(ui, lbl, theme::semibold(10.5), fg, 80.0);
+                let dot_w = 9.0;
+                let (cr, cresp) = ui.allocate_exact_size(vec2(g.size().x + dot_w + 14.0, 20.0), Sense::click());
+                let cresp = named(cresp, lbl).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let fill = if ap { app.accent_color().gamma_multiply(0.18) } else { theme::glass(if cresp.hovered() { 0.14 } else { 0.07 }) };
+                ui.painter().rect_filled(cr, 10.0, fill);
+                let dot_c = if ap { app.accent_color() } else { theme::text_faint() };
+                ui.painter().circle_filled(pos2(cr.left() + 8.0, cr.center().y), 2.5, dot_c);
+                ui.painter().galley(pos2(cr.left() + 8.0 + dot_w - 1.0, cr.center().y - g.size().y / 2.0), g, fg);
+                if cresp.clicked() {
                     app.yt.autoplay = !app.yt.autoplay;
                 }
             } else {
-                ui.add_space(4.0);
                 let sh_on = app.queue.shuffled();
-                if widgets::icon_button(ui, icon::SHUFFLE, 13.0, crate::tr!("ui-shuffle"), sh_on).clicked() {
+                let (sr, sresp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                let sresp = named(sresp, crate::tr!("ui-shuffle")).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if sresp.hovered() {
+                    ui.painter().circle_filled(sr.center(), 11.0, theme::glass(0.14));
+                }
+                icon_at(ui, sr.center(), icon::SHUFFLE, 12.0, if sh_on { app.accent_color() } else { theme::text_dim() });
+                if sresp.clicked() {
                     app.cycle_shuffle();
                 }
             }
         });
     });
 
-    // Reserve 6px at the bottom edge for dragging drawer height taller/shorter.
-    let handle_h = 6.0;
-    let body = Rect::from_min_max(pos2(area.left(), hdr.bottom()), pos2(area.right(), (area.bottom() - handle_h).max(hdr.bottom() + 20.0)));
+    let body = Rect::from_min_max(pos2(area.left(), hdr.bottom()), pos2(area.right(), body_bottom.max(hdr.bottom() + 20.0)));
     if !is_yt {
         up_next_list(app, ui, body);
     } else if items_yt.is_empty() {
@@ -4437,21 +4478,23 @@ fn pip_up_next_list(app: &mut App, ui: &mut Ui, area: Rect) {
     let fade_rect = Rect::from_min_max(pos2(body.left(), body.bottom() - fade_h), body.max);
     super::shell::vgradient(ui.painter(), fade_rect, Color32::TRANSPARENT, theme::panel(0.95));
 
-    // Bottom resize grip to drag drawer height taller/shorter.
-    let grip = Rect::from_min_max(pos2(area.left(), area.bottom() - handle_h), area.max);
+    // Resize grip (top edge when accordion opens above, bottom edge when it opens below).
     let gresp = ui.interact(grip, egui::Id::unique("pip-drawer-resize"), Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeVertical);
     let pill_c = grip.center();
     let bar_col = if gresp.hovered() || gresp.dragged() { theme::text_dim() } else { theme::glass(0.22) };
     ui.painter().rect_filled(Rect::from_center_size(pill_c, vec2(32.0, 2.5)), 1.5, bar_col);
     if gresp.dragged() {
-        let dy = gresp.drag_delta().y;
+        let dy = if up { -gresp.drag_delta().y } else { gresp.drag_delta().y };
         if dy.abs() > 0.25 {
             let next_h = (app.mini.pip_up_next_h + dy).clamp(DRAWER_MIN_H, DRAWER_MAX_H);
-            if (next_h - app.mini.pip_up_next_h).abs() > 0.25 {
-                let actual = next_h - app.mini.pip_up_next_h;
+            let actual = next_h - app.mini.pip_up_next_h;
+            if actual.abs() > 0.25 {
                 app.mini.pip_up_next_h = next_h;
                 let cur = ui.ctx().content_rect().size();
+                if up && let Some(o) = ui.ctx().input(|i| i.viewport().outer_rect) {
+                    ui.ctx().send_viewport_cmd(ViewportCommand::OuterPosition(pos2(o.min.x, o.min.y - actual)));
+                }
                 ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(vec2(cur.x, cur.y + actual)));
             }
         }
