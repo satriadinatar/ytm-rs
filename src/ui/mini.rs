@@ -2115,7 +2115,11 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
 pub(super) fn focus_hwnd(frame: &eframe::Frame) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow};
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
 
     let Ok(handle) = frame.window_handle() else { return };
     let RawWindowHandle::Win32(win32) = handle.as_raw() else { return };
@@ -2125,8 +2129,16 @@ pub(super) fn focus_hwnd(frame: &eframe::Frame) {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
+        let fg = GetForegroundWindow();
+        let fg_thread = if !fg.0.is_null() { GetWindowThreadProcessId(fg, None) } else { 0 };
+        let cur_thread = GetCurrentThreadId();
+        let attached = fg_thread != 0 && fg_thread != cur_thread && AttachThreadInput(cur_thread, fg_thread, true).as_bool();
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        if attached {
+            let _ = AttachThreadInput(cur_thread, fg_thread, false);
+        }
     }
 }
 
