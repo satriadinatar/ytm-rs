@@ -474,7 +474,9 @@ fn hwnd(_: &eframe::CreationContext) -> Option<*mut std::ffi::c_void> {
 fn init_logging() {
     let mut builder = env_logger::Builder::from_env(
         // A test build can be made more talkative: YTM_DEFAULT_LOG=warn,ytm_rs=debug cargo build.
-        env_logger::Env::default().default_filter_or(option_env!("YTM_DEFAULT_LOG").unwrap_or("warn,ytm_rs=info")),
+        env_logger::Env::default().default_filter_or(
+            option_env!("YTM_DEFAULT_LOG").unwrap_or("warn,ytm_rs=info,mpeg2ts_reader=error"),
+        ),
     );
     if let Some(path) = log_file_path() {
         if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {

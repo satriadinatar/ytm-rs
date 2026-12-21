@@ -181,6 +181,26 @@ pub struct YtWatch {
     pub related: Vec<YtVideo>,
     pub related_continuation: Option<String>,
     pub related_chips: Vec<YtChip>,
+    /// Live chat continuation token for active live streams (`None` if disabled or VOD).
+    pub live_chat_continuation: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YtChatMessage {
+    pub id: String,
+    pub author: String,
+    pub text: String,
+    pub avatar: Option<String>,
+    pub is_owner: bool,
+    pub is_mod: bool,
+    pub paid: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct YtLiveChat {
+    pub messages: Vec<YtChatMessage>,
+    pub continuation: Option<String>,
+    pub timeout_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -431,6 +451,103 @@ pub async fn search_page(
     };
     let resp = api.call_youtube("search", body, auth).await?;
     Ok(parse_search_page(&resp))
+}
+
+/// Fetch the latest batch of YouTube Live Chat messages for an active livestream.
+pub async fn live_chat(api: &Api, continuation: &str, auth: bool) -> anyhow::Result<YtLiveChat> {
+    let resp = api
+        .call_youtube("live_chat/get_live_chat", json!({ "continuation": continuation }), auth)
+        .await?;
+    Ok(parse_live_chat(&resp))
+}
+
+fn find_live_chat_continuation(v: &Value) -> Option<String> {
+    let conts = v["contents"]["twoColumnWatchNextResults"]["conversationBar"]["liveChatRenderer"]["continuations"].as_array()?;
+    conts.iter().find_map(|c| {
+        c["reloadContinuationData"]["continuation"]
+            .as_str()
+            .or_else(|| c["invalidationContinuationData"]["continuation"].as_str())
+            .or_else(|| c["timedContinuationData"]["continuation"].as_str())
+            .map(str::to_owned)
+    })
+}
+
+fn parse_live_chat(v: &Value) -> YtLiveChat {
+    let cont = &v["continuationContents"]["liveChatContinuation"];
+    let mut messages = Vec::new();
+    if let Some(actions) = cont["actions"].as_array() {
+        for act in actions {
+            let item = &act["addChatItemAction"]["item"];
+            if let Some(m) = item.get("liveChatTextMessageRenderer").or_else(|| item.get("liveChatPaidMessageRenderer"))
+                && let Some(msg) = parse_chat_message(m, item.get("liveChatPaidMessageRenderer").is_some())
+            {
+                messages.push(msg);
+            }
+        }
+    }
+    let mut continuation = None;
+    let mut timeout_ms = 4000u64;
+    if let Some(conts) = cont["continuations"].as_array() {
+        for c in conts {
+            if let Some(d) = c.get("invalidationContinuationData") {
+                continuation = d["continuation"].as_str().map(str::to_owned);
+                timeout_ms = d["timeoutMs"].as_u64().unwrap_or(4000);
+                break;
+            }
+            if let Some(d) = c.get("timedContinuationData") {
+                continuation = d["continuation"].as_str().map(str::to_owned);
+                timeout_ms = d["timeoutMs"].as_u64().unwrap_or(4000);
+                break;
+            }
+            if let Some(d) = c.get("reloadContinuationData") {
+                continuation = d["continuation"].as_str().map(str::to_owned);
+                break;
+            }
+        }
+    }
+    YtLiveChat {
+        messages,
+        continuation,
+        timeout_ms: timeout_ms.clamp(2000, 15000),
+    }
+}
+
+fn parse_chat_message(m: &Value, is_paid: bool) -> Option<YtChatMessage> {
+    let author = read_text(&m["authorName"]).unwrap_or_default();
+    let mut text = String::new();
+    if let Some(runs) = m["message"]["runs"].as_array() {
+        for r in runs {
+            if let Some(t) = r["text"].as_str() {
+                text.push_str(t);
+            } else if let Some(sc) = r["emoji"]["shortcuts"][0].as_str() {
+                text.push_str(sc);
+            }
+        }
+    }
+    let text = text.trim().to_owned();
+    let paid = if is_paid { read_text(&m["purchaseAmountText"]) } else { None };
+    if author.is_empty() || (text.is_empty() && paid.is_none()) {
+        return None;
+    }
+    let id = m["id"].as_str().unwrap_or_default().to_owned();
+    let avatar = m["authorPhoto"]["thumbnails"]
+        .as_array()
+        .and_then(|a| a.last())
+        .and_then(|t| t["url"].as_str())
+        .map(normalize_thumb_url);
+    let mut is_owner = false;
+    let mut is_mod = false;
+    if let Some(badges) = m["authorBadges"].as_array() {
+        for b in badges {
+            let icon_t = b["liveChatAuthorBadgeRenderer"]["icon"]["iconType"].as_str().unwrap_or("");
+            if icon_t == "OWNER" {
+                is_owner = true;
+            } else if icon_t == "MODERATOR" {
+                is_mod = true;
+            }
+        }
+    }
+    Some(YtChatMessage { id, author, text, avatar, is_owner, is_mod, paid })
 }
 
 /// Fetch the watch page's available caption/subtitle tracks from the player endpoint.
@@ -1052,6 +1169,7 @@ fn parse_watch(video_id: &str, v: &Value) -> YtWatch {
         related,
         related_continuation,
         related_chips,
+        live_chat_continuation: find_live_chat_continuation(v),
     }
 }
 
@@ -2051,5 +2169,40 @@ mod tests {
         assert_eq!(xc[0].end_ms, 2200);
         assert_eq!(xc[0].text, "Rock & Roll '99");
         assert_eq!(xc[1].text, "Next");
+    }
+
+    #[test]
+    fn parses_live_chat_messages_and_continuation() {
+        let sample = json!({
+            "continuationContents": {
+                "liveChatContinuation": {
+                    "actions": [
+                        {
+                            "addChatItemAction": {
+                                "item": {
+                                    "liveChatTextMessageRenderer": {
+                                        "id": "m1",
+                                        "authorName": { "simpleText": "Streamer" },
+                                        "authorBadges": [{ "liveChatAuthorBadgeRenderer": { "icon": { "iconType": "OWNER" } } }],
+                                        "message": { "runs": [{ "text": "Welcome " }, { "emoji": { "shortcuts": [":wave:"] } }] },
+                                        "authorPhoto": { "thumbnails": [{ "url": "//yt3.ggpht.com/own.jpg" }] }
+                                    }
+                                }
+                            }
+                        }
+                    ],
+                    "continuations": [
+                        { "timedContinuationData": { "continuation": "chat_tok_2", "timeoutMs": 3500 } }
+                    ]
+                }
+            }
+        });
+        let chat = parse_live_chat(&sample);
+        assert_eq!(chat.messages.len(), 1);
+        assert!(chat.messages[0].is_owner);
+        assert_eq!(chat.messages[0].text, "Welcome :wave:");
+        assert_eq!(chat.messages[0].avatar.as_deref(), Some("https://yt3.ggpht.com/own.jpg"));
+        assert_eq!(chat.continuation.as_deref(), Some("chat_tok_2"));
+        assert_eq!(chat.timeout_ms, 3500);
     }
 }

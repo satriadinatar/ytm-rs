@@ -137,6 +137,12 @@ pub(super) struct State {
     preferred_lang: Option<String>,
     caption_cues: Vec<crate::youtube::YtCue>,
     caption_cues_loading: bool,
+    /// Live chat state for active YouTube live streams.
+    chat_for: Option<String>,
+    chat_messages: Vec<crate::youtube::YtChatMessage>,
+    chat_continuation: Option<String>,
+    chat_in_flight: bool,
+    chat_next_poll: f64,
 }
 
 impl Default for State {
@@ -185,6 +191,11 @@ impl Default for State {
             preferred_lang: None,
             caption_cues: Vec::new(),
             caption_cues_loading: false,
+            chat_for: None,
+            chat_messages: Vec::new(),
+            chat_continuation: None,
+            chat_in_flight: false,
+            chat_next_poll: 0.0,
         }
     }
 }
@@ -224,6 +235,11 @@ impl State {
             self.watch_loading = true;
             self.related_loading_more = false;
             self.desc_expanded = false;
+            self.chat_for = None;
+            self.chat_messages.clear();
+            self.chat_continuation = None;
+            self.chat_in_flight = false;
+            self.chat_next_poll = 0.0;
             backend.request(Req::YouTubeWatch { video_id: video_id.to_owned() });
         }
         if self.captions_for.as_deref() != Some(video_id) {
@@ -517,9 +533,40 @@ impl State {
         if self.watching.as_deref() == Some(video_id.as_str()) {
             self.watch_loading = false;
             if let Some(w) = watch {
+                if self.chat_for.as_deref() != Some(video_id.as_str()) {
+                    self.chat_for = Some(video_id);
+                    self.chat_messages.clear();
+                    self.chat_continuation.clone_from(&w.live_chat_continuation);
+                    self.chat_in_flight = false;
+                    self.chat_next_poll = 0.0;
+                }
                 self.watch_info = Some(w);
             }
         }
+    }
+
+    pub(super) fn on_live_chat(&mut self, video_id: String, chat: Option<crate::youtube::YtLiveChat>) {
+        if self.chat_for.as_deref() != Some(video_id.as_str()) {
+            return;
+        }
+        self.chat_in_flight = false;
+        let Some(chat) = chat else {
+            self.chat_next_poll = 0.0;
+            return;
+        };
+        for m in chat.messages {
+            let dup = !m.id.is_empty() && self.chat_messages.iter().any(|e| e.id == m.id);
+            if !dup {
+                self.chat_messages.push(m);
+            }
+        }
+        // Cap live chat buffer so long streams stay lightweight.
+        if self.chat_messages.len() > 150 {
+            let drop_n = self.chat_messages.len() - 150;
+            self.chat_messages.drain(..drop_n);
+        }
+        self.chat_continuation = chat.continuation;
+        self.chat_next_poll = -(chat.timeout_ms as f64 / 1000.0);
     }
 
     pub(super) fn on_related_more(&mut self, video_id: String, videos: Vec<YtVideo>, continuation: Option<String>, failed: bool) {
@@ -1844,10 +1891,97 @@ fn watch_details_and_comments(app: &mut App, ui: &mut Ui, track: &crate::model::
         }
     }
 
-    // Full YouTube Comments inline directly below description!
-    if !is_live {
+    // Full YouTube Comments inline for VOD, or polling Live Chat for active livestreams.
+    if is_live {
+        live_chat_panel(app, ui, &track.id, width, now);
+    } else {
         super::comments::inline(app, ui);
     }
+}
+
+fn live_chat_panel(app: &mut App, ui: &mut Ui, video_id: &str, width: f32, now: f64) {
+    // Convert negative delay marker from `on_live_chat` into an absolute egui time target.
+    if app.yt.chat_next_poll < 0.0 {
+        let wait = (-app.yt.chat_next_poll).clamp(2.0, 12.0);
+        app.yt.chat_next_poll = now + wait;
+    }
+    if app.yt.chat_for.as_deref() == Some(video_id)
+        && !app.yt.chat_in_flight
+        && let Some(tok) = app.yt.chat_continuation.clone()
+    {
+        if now >= app.yt.chat_next_poll {
+            app.yt.chat_in_flight = true;
+            app.yt.chat_next_poll = now + 4.0;
+            app.backend.request(Req::YouTubeLiveChat { video_id: video_id.to_owned(), continuation: tok });
+        } else {
+            let left = (app.yt.chat_next_poll - now).max(0.1);
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
+        }
+    }
+
+    egui::Frame::new()
+        .fill(theme::glass(0.05))
+        .corner_radius(theme::corner(10.0))
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width((width - 24.0).max(160.0));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(crate::tr!("yt-live-chat")).font(theme::semibold(14.5)).color(theme::text()));
+                if app.yt.chat_in_flight {
+                    ui.add_space(6.0);
+                    ui.spinner();
+                }
+            });
+            ui.add_space(8.0);
+
+            if app.yt.chat_messages.is_empty() {
+                let msg = if app.yt.watch_loading {
+                    crate::tr!("yt-loading")
+                } else if app.yt.chat_continuation.is_none() && !app.yt.chat_in_flight {
+                    crate::tr!("yt-live-chat-off")
+                } else {
+                    crate::tr!("yt-live-chat-waiting")
+                };
+                ui.label(RichText::new(msg).font(theme::regular(12.5)).color(theme::text_dim()));
+                return;
+            }
+
+            let msgs = app.yt.chat_messages.clone();
+            egui::ScrollArea::vertical()
+                .id_salt(("yt-live-chat", video_id))
+                .max_height(360.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for m in &msgs {
+                        ui.horizontal_top(|ui| {
+                            let (av_r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                            if let Some(url) = &m.avatar {
+                                paint_cover(ui, av_r, &[Thumb { url: url.clone(), width: 48, height: 48 }], 11.0, 1.0);
+                            } else {
+                                ui.painter().circle_filled(av_r.center(), 11.0, theme::glass(0.10));
+                            }
+                            ui.add_space(6.0);
+                            let name_color = if m.is_owner {
+                                Color32::from_rgb(0xFF, 0xC8, 0x3D)
+                            } else if m.is_mod {
+                                Color32::from_rgb(0x5E, 0x84, 0xF1)
+                            } else {
+                                theme::text_dim()
+                            };
+                            let mut line = egui::text::LayoutJob::default();
+                            line.append(&m.author, 0.0, egui::TextFormat { font_id: theme::semibold(12.0), color: name_color, ..Default::default() });
+                            if let Some(paid) = &m.paid {
+                                line.append(&format!(" [{paid}]"), 0.0, egui::TextFormat { font_id: theme::semibold(11.5), color: Color32::from_rgb(0xFF, 0xC8, 0x3D), ..Default::default() });
+                            }
+                            if !m.text.is_empty() {
+                                line.append(&format!("  {}", m.text), 0.0, egui::TextFormat { font_id: theme::regular(12.5), color: theme::text(), ..Default::default() });
+                            }
+                            ui.add(egui::Label::new(line).wrap());
+                        });
+                        ui.add_space(5.0);
+                    }
+                });
+        });
 }
 
 fn watch_related_column(app: &mut App, ui: &mut Ui, video_id: &str, width: f32) {

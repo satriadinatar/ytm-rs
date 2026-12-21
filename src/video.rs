@@ -527,11 +527,31 @@ pub struct LiveSink {
 impl LiveSink {
     pub fn push(&self, pts: f64, image: egui::ColorImage) {
         let mut frames = self.shared.frames.lock().unwrap();
-        // Bound memory if playback pauses or lags behind live segments.
-        while frames.len() >= READY * 2 {
+        // Bound memory gently without discarding fresh upcoming frames during a live segment.
+        while frames.len() >= READY * 3 {
             frames.pop_front();
         }
         frames.push_back(Frame { pts, image });
+    }
+
+    /// Wait until the frame queue drops below `READY` (or `max_wait` elapses).
+    /// Returns `false` if playback was stopped.
+    pub fn wait_room(&self, max_wait: Duration) -> bool {
+        let deadline = std::time::Instant::now() + max_wait;
+        loop {
+            if self.shared.stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            let frames = self.shared.frames.lock().unwrap();
+            if frames.len() < READY {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return !self.shared.stop.load(Ordering::Relaxed);
+            }
+            let _ = self.shared.taken.wait_timeout(frames, left.min(Duration::from_millis(80))).unwrap();
+        }
     }
 
     pub fn stopped(&self) -> bool {

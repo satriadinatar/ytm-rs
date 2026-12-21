@@ -348,6 +348,9 @@ impl App {
                     self.toast(msg);
                 }
             }
+            Resp::YouTubeLiveChat { video_id, chat } => {
+                self.yt.on_live_chat(video_id, chat);
+            }
             Resp::YouTubeCaptions { video_id, tracks } => {
                 self.yt.on_captions(video_id, tracks, &self.backend);
             }

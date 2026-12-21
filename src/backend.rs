@@ -161,6 +161,8 @@ pub enum Req {
     YouTubePlaylist { playlist_id: String, continuation: Option<String>, append: bool },
     /// Resolve a pasted YouTube URL or video ID to play (and optionally pop straight into PiP).
     YouTubeOpen { video_id: String, pip: bool },
+    /// Fetch the latest batch of YouTube Live Chat messages for an active live stream.
+    YouTubeLiveChat { video_id: String, continuation: String },
     /// Fetch available caption/subtitle tracks for a YouTube video.
     YouTubeCaptions { video_id: String },
     /// Download and parse a specific YouTube subtitle track (`fmt=json3` / XML fallback).
@@ -259,7 +261,7 @@ impl Req {
             Req::PlayCollection { .. } => crate::tr!("settings-playback"),
             Req::Play { .. } | Req::PlayLive { .. } => crate::tr!("settings-playback"),
             Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } => crate::tr!("settings-playback"),
-            Req::VideoStream { .. } | Req::MusicVideo(_) | Req::YouTubeOpen { .. } | Req::YouTubeWatch { .. } | Req::YouTubeRelatedMore { .. } | Req::YouTubeCaptions { .. } | Req::YouTubeCaptionCues { .. } => crate::tr!("ui-video"),
+            Req::VideoStream { .. } | Req::MusicVideo(_) | Req::YouTubeOpen { .. } | Req::YouTubeWatch { .. } | Req::YouTubeRelatedMore { .. } | Req::YouTubeLiveChat { .. } | Req::YouTubeCaptions { .. } | Req::YouTubeCaptionCues { .. } => crate::tr!("ui-video"),
             Req::YouTubeSearch { .. } | Req::YouTubeFeed { .. } | Req::YouTubeChannel { .. } | Req::YouTubePlaylist { .. } => crate::tr!("nav-youtube"),
             Req::Canvas(_) => crate::tr!("settings-animated-covers"),
             Req::Like { .. } | Req::LikeMany { .. } | Req::UnlikeBoth { .. } => crate::tr!("ui-like"),
@@ -289,7 +291,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Suggestions { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::Lyrics { .. } | Req::Segments { .. } | Req::Heatmap { .. } | Req::HookPreview { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::SongAlbum(_) | Req::YouTubeWatch { .. } | Req::YouTubeRelatedMore { .. } | Req::YouTubeCaptions { .. } | Req::YouTubeCaptionCues { .. })
+        matches!(self, Req::Suggest { .. } | Req::Suggestions { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::Lyrics { .. } | Req::Segments { .. } | Req::Heatmap { .. } | Req::HookPreview { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::SongAlbum(_) | Req::YouTubeWatch { .. } | Req::YouTubeRelatedMore { .. } | Req::YouTubeLiveChat { .. } | Req::YouTubeCaptions { .. } | Req::YouTubeCaptionCues { .. })
     }
 }
 
@@ -648,6 +650,7 @@ pub enum Resp {
     YouTubeChannel { channel_id: String, params: Option<String>, append: bool, page: Option<crate::youtube::YtChannelPage>, failed: bool },
     YouTubePlaylist { playlist_id: String, append: bool, page: Option<crate::youtube::YtPlaylistPage>, failed: bool },
     YouTubeOpen { video: Option<crate::youtube::YtVideo>, pip: bool, error: Option<String> },
+    YouTubeLiveChat { video_id: String, chat: Option<crate::youtube::YtLiveChat> },
     YouTubeCaptions { video_id: String, tracks: Vec<crate::youtube::YtCaptionTrack> },
     YouTubeCaptionCues { video_id: String, key: String, cues: Vec<crate::youtube::YtCue>, failed: bool },
     /// A live stream's audio is running and its video hub is ready to attach a `video::Player`.
@@ -2295,6 +2298,16 @@ impl Backend {
                             Resp::YouTubeOpen { video: None, pip, error: Some(format!("{e:#}")) }
                         }
                     }
+                }
+                Req::YouTubeLiveChat { video_id, continuation } => {
+                    let chat = match crate::youtube::live_chat(api, &continuation, me).await {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            log::debug!("youtube live chat {video_id}: {e:#}");
+                            None
+                        }
+                    };
+                    Resp::YouTubeLiveChat { video_id, chat }
                 }
                 Req::YouTubeCaptions { video_id } => {
                     let visitor = api.visitor_data(false).await.unwrap_or_default();

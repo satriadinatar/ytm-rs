@@ -330,14 +330,37 @@ impl AacState {
     }
 }
 
-fn decode_h264_segment(dec: &mut H264Decoder, h264: &[u8]) -> Vec<egui::ColorImage> {
-    let mut frames = Vec::new();
+fn decode_and_push_h264_segment(
+    dec: &mut H264Decoder,
+    h264: &[u8],
+    sink: &LiveSink,
+    status: &AudioStatus,
+    start_pts: f64,
+    fps: f64,
+    alive: &impl Fn() -> bool,
+) -> usize {
+    let step = if fps.is_finite() && fps >= 10.0 { 1.0 / fps } else { 1.0 / 30.0 };
+    let mut emitted = 0usize;
     for nal in openh264::nal_units(h264) {
+        if !alive() || sink.stopped() {
+            break;
+        }
         if let Ok(Some(yuv)) = dec.decode(nal) {
-            frames.push(video::yuv_to_image(&yuv));
+            let pts = start_pts + emitted as f64 * step;
+            emitted += 1;
+            let clock = status.position_smooth().as_secs_f64();
+            // Skip YUV->RGB conversion if this frame is already behind the audio clock so
+            // software decoding catches up smoothly instead of turning into a slideshow.
+            if clock - pts > 0.06 {
+                continue;
+            }
+            if !sink.wait_room(Duration::from_millis(600)) {
+                break;
+            }
+            sink.push(pts, video::yuv_to_image(&yuv));
         }
     }
-    frames
+    emitted
 }
 
 async fn resolve_variants(http: &reqwest::Client, video_id: &str, visitor_data: &str, max_height: u32, allow_60fps: bool) -> anyhow::Result<Vec<LiveVariant>> {
@@ -474,7 +497,7 @@ pub async fn start(
     let (rate, channels) = (aac.rate, aac.channels);
     let first_secs = if first_pcm.is_empty() { first_dur } else { (first_pcm.len() / channels as usize) as f64 / rate as f64 };
 
-    let (tx, rx): (Sender<Vec<f32>>, Receiver<Vec<f32>>) = bounded(6);
+    let (tx, rx): (Sender<Vec<f32>>, Receiver<Vec<f32>>) = bounded(12);
     if !first_pcm.is_empty() {
         let _ = tx.send(first_pcm);
     }
@@ -484,36 +507,98 @@ pub async fn start(
     let handle = tokio::runtime::Handle::current();
     let media_url = variant.url;
     let audio_url = variant.audio_url;
+    let variant_fps = variant.fps.max(15) as f64;
 
-    std::thread::Builder::new()
-        .name("live-hls".into())
-        .spawn(move || {
-            let mut session = Session {
-                http,
-                handle,
-                video_id,
-                visitor_data,
-                max_height,
-                allow_60fps,
-                status,
-                generation,
-                hub,
-                shared,
-                stop,
-                media_url,
-                audio_url,
-                last_seq: first_seq,
-                last_audio_seq,
-                next_pts: first_secs,
-                pending,
-                pending_audio,
-                target_dur,
-                aac,
-                video: None,
-            };
-            session.run(tx, rate, channels);
-        })
-        .expect("a thread for live HLS");
+    if let Some(aurl) = audio_url {
+        // Run separate audio and video workers concurrently so audio never stalls behind
+        // software H.264 decoding and video streams frame-by-frame with backpressure.
+        let http_v = http.clone();
+        let handle_v = handle.clone();
+        let vid_v = video_id.clone();
+        let vis_v = visitor_data.clone();
+        let status_v = status.clone();
+        let shared_v = shared.clone();
+        let stop_v = stop.clone();
+
+        std::thread::Builder::new()
+            .name("live-hls-audio".into())
+            .spawn(move || {
+                let mut audio_worker = AudioWorker {
+                    http,
+                    handle,
+                    video_id,
+                    visitor_data,
+                    max_height,
+                    allow_60fps,
+                    status,
+                    generation,
+                    shared,
+                    stop,
+                    audio_url: aurl,
+                    last_seq: last_audio_seq,
+                    pending: pending_audio,
+                    target_dur,
+                    aac,
+                };
+                audio_worker.run(tx);
+            })
+            .expect("a thread for live HLS audio");
+
+        std::thread::Builder::new()
+            .name("live-hls-video".into())
+            .spawn(move || {
+                let mut video_worker = VideoWorker {
+                    http: http_v,
+                    handle: handle_v,
+                    video_id: vid_v,
+                    visitor_data: vis_v,
+                    max_height,
+                    allow_60fps,
+                    status: status_v,
+                    generation,
+                    hub,
+                    shared: shared_v,
+                    stop: stop_v,
+                    media_url,
+                    last_seq: first_seq,
+                    next_pts: first_secs,
+                    pending,
+                    target_dur,
+                    fps: variant_fps,
+                    video: None,
+                };
+                video_worker.run();
+            })
+            .expect("a thread for live HLS video");
+    } else {
+        std::thread::Builder::new()
+            .name("live-hls".into())
+            .spawn(move || {
+                let mut session = Session {
+                    http,
+                    handle,
+                    video_id,
+                    visitor_data,
+                    max_height,
+                    allow_60fps,
+                    status,
+                    generation,
+                    hub,
+                    shared,
+                    stop,
+                    media_url,
+                    last_seq: first_seq,
+                    next_pts: first_secs,
+                    pending,
+                    target_dur,
+                    fps: variant_fps,
+                    aac,
+                    video: None,
+                };
+                session.run(tx, rate, channels);
+            })
+            .expect("a thread for live HLS");
+    }
 
     Ok((source, height))
 }
@@ -533,8 +618,9 @@ async fn open_variant(http: &reqwest::Client, variant: &LiveVariant) -> anyhow::
     let playlist = fetch_playlist(http, &variant.url).await?;
     anyhow::ensure!(!playlist.segments.is_empty(), "live HLS playlist has no segments");
 
-    // Start near the live edge: the last two segments, one of them as a cushion.
-    let start_idx = playlist.segments.len().saturating_sub(2);
+    // Start near the live edge with a 2-segment cushion when available so playback doesn't
+    // underrun immediately on first frame.
+    let start_idx = playlist.segments.len().saturating_sub(3);
     let (first_seq, first_dur, first_url) = playlist.segments[start_idx].clone();
 
     let (first_adts, last_audio_seq, pending_audio) = if let Some(aurl) = &variant.audio_url {
@@ -571,7 +657,232 @@ async fn open_variant(http: &reqwest::Client, variant: &LiveVariant) -> anyhow::
     })
 }
 
-/// What the live thread keeps between segments.
+struct AudioWorker {
+    http: reqwest::Client,
+    handle: tokio::runtime::Handle,
+    video_id: String,
+    visitor_data: String,
+    max_height: u32,
+    allow_60fps: bool,
+    status: Arc<AudioStatus>,
+    generation: u64,
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+    audio_url: String,
+    last_seq: u64,
+    pending: Vec<(u64, f64, String)>,
+    target_dur: f64,
+    aac: AacState,
+}
+
+impl AudioWorker {
+    fn alive(&self) -> bool {
+        !self.shared.is_cancelled() && !self.stop.load(Ordering::Relaxed) && self.status.wanted_gen.load(Ordering::Relaxed) == self.generation
+    }
+
+    fn nap(&self, wait: Duration) {
+        let step = Duration::from_millis(80);
+        let mut slept = Duration::ZERO;
+        while slept < wait && self.alive() {
+            std::thread::sleep(step);
+            slept += step;
+        }
+    }
+
+    fn run(&mut self, tx: Sender<Vec<f32>>) {
+        let mut errors = 0u32;
+        while self.alive() {
+            if self.pending.is_empty() {
+                match self.handle.block_on(fetch_playlist(&self.http, &self.audio_url)) {
+                    Ok(pl) => {
+                        errors = 0;
+                        self.target_dur = pl.target_duration;
+                        let last = self.last_seq;
+                        let before = self.pending.len();
+                        self.pending.extend(pl.segments.into_iter().filter(|s| s.0 > last));
+                        if pl.ended && self.pending.is_empty() {
+                            break;
+                        }
+                        if self.pending.len() == before {
+                            self.nap(Duration::from_millis(350));
+                            continue;
+                        }
+                    }
+                    Err(e) => {
+                        errors += 1;
+                        log::warn!("live {}: audio playlist poll failed ({errors}): {e:#}", self.video_id);
+                        if errors >= 3
+                            && let Ok(v) = self.handle.block_on(resolve_variant(&self.http, &self.video_id, &self.visitor_data, self.max_height, self.allow_60fps))
+                            && let Some(aurl) = v.audio_url
+                        {
+                            self.audio_url = aurl;
+                            errors = 0;
+                        } else if errors >= 8 {
+                            break;
+                        }
+                        self.nap(Duration::from_millis(400));
+                        continue;
+                    }
+                }
+            }
+            if self.pending.len() > 6 {
+                let drop = self.pending.len() - 3;
+                self.pending.drain(..drop);
+            }
+            let (seq, _, url) = self.pending.remove(0);
+            self.last_seq = self.last_seq.max(seq);
+            let Ok(bytes) = self.handle.block_on(fetch_segment(&self.http, &url)) else {
+                continue;
+            };
+            if !self.alive() {
+                break;
+            }
+            let Ok(adts) = extract_audio_bytes(&bytes) else { continue };
+            let mut pcm = self.aac.decode_segment(&adts);
+            while !pcm.is_empty() {
+                if !self.alive() {
+                    self.stop.store(true, Ordering::Relaxed);
+                    return;
+                }
+                match tx.send_timeout(pcm, Duration::from_millis(100)) {
+                    Ok(()) => break,
+                    Err(crossbeam_channel::SendTimeoutError::Timeout(c)) => pcm = c,
+                    Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
+                        self.stop.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            }
+        }
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+struct VideoWorker {
+    http: reqwest::Client,
+    handle: tokio::runtime::Handle,
+    video_id: String,
+    visitor_data: String,
+    max_height: u32,
+    allow_60fps: bool,
+    status: Arc<AudioStatus>,
+    generation: u64,
+    hub: Arc<LiveHub>,
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+    media_url: String,
+    last_seq: u64,
+    next_pts: f64,
+    pending: Vec<(u64, f64, String)>,
+    target_dur: f64,
+    fps: f64,
+    video: Option<(u64, H264Decoder)>,
+}
+
+impl VideoWorker {
+    fn alive(&self) -> bool {
+        !self.shared.is_cancelled() && !self.stop.load(Ordering::Relaxed) && self.status.wanted_gen.load(Ordering::Relaxed) == self.generation
+    }
+
+    fn nap(&self, wait: Duration) {
+        let step = Duration::from_millis(80);
+        let mut slept = Duration::ZERO;
+        while slept < wait && self.alive() {
+            std::thread::sleep(step);
+            slept += step;
+        }
+    }
+
+    fn run(&mut self) {
+        let mut errors = 0u32;
+        while self.alive() {
+            if self.hub.current().0.is_none() {
+                self.video = None;
+                self.nap(Duration::from_millis(150));
+                continue;
+            }
+            if self.pending.is_empty() {
+                match self.handle.block_on(fetch_playlist(&self.http, &self.media_url)) {
+                    Ok(pl) => {
+                        errors = 0;
+                        self.target_dur = pl.target_duration;
+                        let last = self.last_seq;
+                        let before = self.pending.len();
+                        self.pending.extend(pl.segments.into_iter().filter(|s| s.0 > last));
+                        if pl.ended && self.pending.is_empty() {
+                            break;
+                        }
+                        if self.pending.len() == before {
+                            self.nap(Duration::from_millis(350));
+                            continue;
+                        }
+                    }
+                    Err(e) => {
+                        errors += 1;
+                        log::warn!("live {}: video playlist poll failed ({errors}): {e:#}", self.video_id);
+                        if errors >= 3
+                            && let Ok(v) = self.handle.block_on(resolve_variant(&self.http, &self.video_id, &self.visitor_data, self.max_height, self.allow_60fps))
+                        {
+                            self.media_url = v.url;
+                            self.fps = v.fps.max(15) as f64;
+                            errors = 0;
+                        } else if errors >= 8 {
+                            break;
+                        }
+                        self.nap(Duration::from_millis(400));
+                        continue;
+                    }
+                }
+            }
+            if self.pending.len() > 5 {
+                let drop = self.pending.len() - 2;
+                self.pending.drain(..drop);
+                self.next_pts = self.status.position_smooth().as_secs_f64();
+            }
+            let (seq, dur, url) = self.pending.remove(0);
+            self.last_seq = self.last_seq.max(seq);
+            let Ok(bytes) = self.handle.block_on(fetch_segment(&self.http, &url)) else {
+                continue;
+            };
+            if !self.alive() {
+                break;
+            }
+            let Ok((_, h264)) = hls::unpack_av(&bytes) else { continue };
+            let clock = self.status.position_smooth().as_secs_f64();
+            if self.next_pts < clock - 0.3 {
+                self.next_pts = clock;
+            }
+            let (sink, epoch) = self.hub.current();
+            let Some(sink) = sink else {
+                self.video = None;
+                continue;
+            };
+            if h264.is_empty() {
+                self.next_pts += dur;
+                continue;
+            }
+            if self.video.as_ref().is_none_or(|(e, _)| *e != epoch) {
+                match H264Decoder::with_api_config(OpenH264API::from_source(), DecoderConfig::new().flush_after_decode(Flush::NoFlush)) {
+                    Ok(d) => self.video = Some((epoch, d)),
+                    Err(e) => {
+                        log::warn!("live {}: no H.264 decoder: {e}", self.video_id);
+                        sink.set_failed();
+                        break;
+                    }
+                }
+            }
+            let alive = || !self.shared.is_cancelled() && !self.stop.load(Ordering::Relaxed) && self.status.wanted_gen.load(Ordering::Relaxed) == self.generation;
+            let emitted = if let Some((_, dec)) = &mut self.video {
+                decode_and_push_h264_segment(dec, &h264, &sink, &self.status, self.next_pts, self.fps, &alive)
+            } else {
+                0
+            };
+            self.next_pts += if emitted > 0 { emitted as f64 / self.fps } else { dur };
+        }
+    }
+}
+
+/// What the muxed live thread keeps between segments.
 struct Session {
     http: reqwest::Client,
     handle: tokio::runtime::Handle,
@@ -585,14 +896,12 @@ struct Session {
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
     media_url: String,
-    audio_url: Option<String>,
     last_seq: u64,
-    last_audio_seq: u64,
     /// When the next segment's picture is due, in the audio clock's seconds.
     next_pts: f64,
     pending: Vec<(u64, f64, String)>,
-    pending_audio: Vec<(u64, f64, String)>,
     target_dur: f64,
+    fps: f64,
     aac: AacState,
     /// The picture decoder and the hub epoch it was made for.
     video: Option<(u64, H264Decoder)>,
@@ -605,7 +914,7 @@ impl Session {
 
     /// Sleeps `wait` in short steps, so a cancel is seen at once.
     fn nap(&self, wait: Duration) {
-        let step = Duration::from_millis(100);
+        let step = Duration::from_millis(80);
         let mut slept = Duration::ZERO;
         while slept < wait && self.alive() {
             std::thread::sleep(step);
@@ -616,138 +925,74 @@ impl Session {
     fn run(&mut self, tx: Sender<Vec<f32>>, rate: u32, channels: u16) {
         let mut errors = 0u32;
         while self.alive() {
-            let need_video = self.pending.is_empty();
-            let need_audio = self.audio_url.is_some() && self.pending_audio.is_empty();
-            if need_video || need_audio {
-                self.nap(Duration::from_secs_f64((self.target_dur * 0.5).clamp(0.8, 3.0)));
-                if !self.alive() {
-                    break;
-                }
-                if need_video {
-                    match self.handle.block_on(fetch_playlist(&self.http, &self.media_url)) {
-                        Ok(pl) => {
-                            errors = 0;
-                            self.target_dur = pl.target_duration;
-                            let last = self.last_seq;
-                            self.pending.extend(pl.segments.into_iter().filter(|s| s.0 > last));
-                            if pl.ended && self.pending.is_empty() && self.pending_audio.is_empty() {
-                                log::info!("live {}: the stream ended", self.video_id);
-                                break;
-                            }
+            if self.pending.is_empty() {
+                match self.handle.block_on(fetch_playlist(&self.http, &self.media_url)) {
+                    Ok(pl) => {
+                        errors = 0;
+                        self.target_dur = pl.target_duration;
+                        let last = self.last_seq;
+                        let before = self.pending.len();
+                        self.pending.extend(pl.segments.into_iter().filter(|s| s.0 > last));
+                        if pl.ended && self.pending.is_empty() {
+                            log::info!("live {}: the stream ended", self.video_id);
+                            break;
                         }
-                        Err(e) => {
-                            errors += 1;
-                            log::warn!("live {}: playlist poll failed ({errors}): {e:#}", self.video_id);
-                            // The playlist's address can expire: ask for a fresh one.
-                            if errors >= 3
-                                && let Ok(v) = self.handle.block_on(resolve_variant(&self.http, &self.video_id, &self.visitor_data, self.max_height, self.allow_60fps))
-                            {
-                                self.media_url = v.url;
-                                self.audio_url = v.audio_url;
-                                errors = 0;
-                            } else if errors >= 8 {
-                                break;
-                            }
+                        if self.pending.len() == before {
+                            self.nap(Duration::from_millis(350));
                             continue;
                         }
                     }
-                }
-                if let Some(aurl) = self.audio_url.clone()
-                    && self.pending_audio.is_empty()
-                {
-                    match self.handle.block_on(fetch_playlist(&self.http, &aurl)) {
-                        Ok(pl) => {
-                            let last = self.last_audio_seq;
-                            self.pending_audio.extend(pl.segments.into_iter().filter(|s| s.0 > last));
+                    Err(e) => {
+                        errors += 1;
+                        log::warn!("live {}: playlist poll failed ({errors}): {e:#}", self.video_id);
+                        // The playlist's address can expire: ask for a fresh one.
+                        if errors >= 3
+                            && let Ok(v) = self.handle.block_on(resolve_variant(&self.http, &self.video_id, &self.visitor_data, self.max_height, self.allow_60fps))
+                        {
+                            self.media_url = v.url;
+                            self.fps = v.fps.max(15) as f64;
+                            errors = 0;
+                        } else if errors >= 8 {
+                            break;
                         }
-                        Err(e) => {
-                            log::debug!("live {}: audio playlist poll failed: {e:#}", self.video_id);
-                        }
+                        self.nap(Duration::from_millis(400));
+                        continue;
                     }
                 }
             }
             // Far behind (a stall, a slow network): skip ahead to the live edge.
-            if self.pending.len() > 4 {
+            if self.pending.len() > 5 {
                 let drop = self.pending.len() - 2;
                 self.pending.drain(..drop);
                 self.next_pts = self.status.position_smooth().as_secs_f64();
             }
-            if self.pending_audio.len() > 4 {
-                let drop = self.pending_audio.len() - 2;
-                self.pending_audio.drain(..drop);
-            }
 
-            if self.audio_url.is_some() {
-                if self.pending_audio.is_empty() && self.pending.is_empty() {
+            let (seq, dur, url) = self.pending.remove(0);
+            self.last_seq = self.last_seq.max(seq);
+            let bytes = match self.handle.block_on(fetch_segment(&self.http, &url)) {
+                Ok(b) => b,
+                Err(e) => {
+                    log::debug!("live {}: segment {seq} failed: {e:#}", self.video_id);
                     continue;
                 }
-                // Decode separate audio segment first so audio never stalls behind video decode.
-                let mut seg_secs = 0.0;
-                if !self.pending_audio.is_empty() {
-                    let (a_seq, a_dur, a_url) = self.pending_audio.remove(0);
-                    self.last_audio_seq = self.last_audio_seq.max(a_seq);
-                    if let Ok(a_bytes) = self.handle.block_on(fetch_segment(&self.http, &a_url))
-                        && self.alive()
-                        && let Ok(adts) = extract_audio_bytes(&a_bytes)
-                    {
-                        let pcm = self.aac.decode_segment(&adts);
-                        seg_secs = if pcm.is_empty() { a_dur } else { (pcm.len() / channels as usize) as f64 / rate as f64 };
-                        let clock = self.status.position_smooth().as_secs_f64();
-                        if self.next_pts < clock - 0.25 {
-                            self.next_pts = clock;
-                        }
-                        if !pcm.is_empty() && !self.send_audio(&tx, pcm) {
-                            break;
-                        }
-                    }
-                }
-                if !self.pending.is_empty() {
-                    let (seq, dur, url) = self.pending.remove(0);
-                    self.last_seq = self.last_seq.max(seq);
-                    if self.hub.current().0.is_some()
-                        && let Ok(bytes) = self.handle.block_on(fetch_segment(&self.http, &url))
-                        && self.alive()
-                        && let Ok((_, h264)) = hls::unpack_av(&bytes)
-                    {
-                        let v_secs = if seg_secs > 0.0 { seg_secs } else { dur };
-                        self.show(&h264, v_secs);
-                    }
-                    if seg_secs <= 0.0 {
-                        seg_secs = dur;
-                    }
-                }
-                self.next_pts += seg_secs;
-            } else {
-                if self.pending.is_empty() {
-                    continue;
-                }
-                let (seq, dur, url) = self.pending.remove(0);
-                self.last_seq = self.last_seq.max(seq);
-                let bytes = match self.handle.block_on(fetch_segment(&self.http, &url)) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        log::debug!("live {}: segment {seq} failed: {e:#}", self.video_id);
-                        continue;
-                    }
-                };
-                if !self.alive() {
-                    break;
-                }
-                let Ok((adts, h264)) = hls::unpack_av(&bytes) else { continue };
-                let pcm = self.aac.decode_segment(&adts);
-                let secs = if pcm.is_empty() { dur } else { (pcm.len() / channels as usize) as f64 / rate as f64 };
-                // Silence played while a segment was late: this one's picture is due when its
-                // sound is, which is now.
-                let clock = self.status.position_smooth().as_secs_f64();
-                if self.next_pts < clock - 0.25 {
-                    self.next_pts = clock;
-                }
-                if !pcm.is_empty() && !self.send_audio(&tx, pcm) {
-                    break;
-                }
-                self.show(&h264, secs);
-                self.next_pts += secs;
+            };
+            if !self.alive() {
+                break;
             }
+            let Ok((adts, h264)) = hls::unpack_av(&bytes) else { continue };
+            let pcm = self.aac.decode_segment(&adts);
+            let secs = if pcm.is_empty() { dur } else { (pcm.len() / channels as usize) as f64 / rate as f64 };
+            // Silence played while a segment was late: this one's picture is due when its
+            // sound is, which is now.
+            let clock = self.status.position_smooth().as_secs_f64();
+            if self.next_pts < clock - 0.3 {
+                self.next_pts = clock;
+            }
+            if !pcm.is_empty() && !self.send_audio(&tx, pcm) {
+                break;
+            }
+            self.show(&h264);
+            self.next_pts += secs;
         }
         self.stop.store(true, Ordering::Relaxed);
     }
@@ -767,8 +1012,8 @@ impl Session {
         }
     }
 
-    /// Decodes the segment's picture, when the video is on show.
-    fn show(&mut self, h264: &[u8], secs: f64) {
+    /// Decodes the segment's picture frame-by-frame with pacing, when the video is on show.
+    fn show(&mut self, h264: &[u8]) {
         let (sink, epoch) = self.hub.current();
         let Some(sink) = sink else {
             self.video = None;
@@ -788,20 +1033,10 @@ impl Session {
                 }
             }
         }
+        let alive = || !self.shared.is_cancelled() && !self.stop.load(Ordering::Relaxed) && self.status.wanted_gen.load(Ordering::Relaxed) == self.generation;
         if let Some((_, dec)) = &mut self.video {
-            push_segment_frames(&sink, self.next_pts, secs, decode_h264_segment(dec, h264));
+            decode_and_push_h264_segment(dec, h264, &sink, &self.status, self.next_pts, self.fps, &alive);
         }
-    }
-}
-
-fn push_segment_frames(sink: &LiveSink, start_pts: f64, seg_secs: f64, frames: Vec<egui::ColorImage>) {
-    let n = frames.len();
-    if n == 0 {
-        return;
-    }
-    let step = seg_secs / n as f64;
-    for (i, image) in frames.into_iter().enumerate() {
-        sink.push(start_pts + i as f64 * step, image);
     }
 }
 
