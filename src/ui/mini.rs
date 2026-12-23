@@ -4440,11 +4440,8 @@ fn pip_up_next_list(app: &mut App, ui: &mut Ui, area: Rect) {
                     continue;
                 }
                 let resp = named(resp, &v.title).on_hover_cursor(egui::CursorIcon::PointingHand);
-                let is_next = i == 0;
                 if resp.hovered() {
                     ui.painter().rect_filled(rect, 6.0, theme::glass(0.10));
-                } else if is_next {
-                    ui.painter().rect_filled(rect, 6.0, theme::glass(0.05));
                 }
                 let tw = ((row_h - 8.0) * 16.0 / 9.0).round();
                 let art = Rect::from_min_size(rect.min + Vec2::splat(4.0), vec2(tw, row_h - 8.0));
@@ -4456,8 +4453,7 @@ fn pip_up_next_list(app: &mut App, ui: &mut Ui, area: Rect) {
                 let x = art.right() + 10.0;
                 let right_w = if v.duration_text.is_empty() { 8.0 } else { 48.0 };
                 let w = (rect.right() - x - right_w).max(20.0);
-                let title_col = if is_next { app.accent_color() } else { theme::text() };
-                text_at(ui, pos2(x, rect.top() + 6.0), &v.title, theme::semibold(12.0), title_col, w);
+                text_at(ui, pos2(x, rect.top() + 6.0), &v.title, theme::semibold(12.0), theme::text(), w);
                 text_at(ui, pos2(x, rect.top() + 24.0), &v.channel, theme::regular(11.0), theme::text_dim(), w);
                 if !v.duration_text.is_empty() {
                     let col = if v.is_live { theme::RED } else { theme::text_faint() };

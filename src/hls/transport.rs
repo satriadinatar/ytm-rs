@@ -4,7 +4,7 @@ use bytes::Bytes;
 use mpeg2ts_reader::StreamType;
 use mpeg2ts_reader::demultiplex::{self, Demultiplex, FilterChangeset, FilterRequest, NullPacketFilter, PatPacketFilter, PmtPacketFilter};
 use mpeg2ts_reader::packet::{Packet, Pid};
-use mpeg2ts_reader::pes::{ElementaryStreamConsumer, PesContents, PesHeader, PesPacketFilter};
+use mpeg2ts_reader::pes::{ElementaryStreamConsumer, PesContents, PesHeader, PesPacketFilter, PtsDts};
 
 mpeg2ts_reader::packet_filter_switch! {
     Filter<AudioContext> {
@@ -101,7 +101,41 @@ pub struct AvContext {
     video_pid: Option<Pid>,
     audio: Vec<u8>,
     video: Vec<u8>,
+    audio_pts: Option<u64>,
+    video_pes_pts: Vec<u64>,
     seen_streams: Vec<u8>,
+}
+
+/// Demuxed audio/video payloads from an MPEG-TS segment with their 90 kHz 33-bit PES PTS.
+#[derive(Default)]
+pub(crate) struct AvSegment {
+    pub audio: Vec<u8>,
+    pub video: Vec<u8>,
+    /// First audio PES PTS seen in this segment, if present.
+    pub audio_pts: Option<u64>,
+    /// Video PES PTS values in packet arrival order (one per video access unit that had PTS).
+    pub video_pes_pts: Vec<u64>,
+}
+
+/// Signed delta `(ts - base)` in seconds on a 33-bit 90 kHz MPEG clock.
+pub(crate) fn mpeg_pts_diff_secs(ts: u64, base: u64) -> f64 {
+    const WRAP: u64 = 1u64 << 33;
+    const HALF: u64 = 1u64 << 32;
+    let diff = ts.wrapping_sub(base) & (WRAP - 1);
+    let signed = if diff >= HALF {
+        diff as i64 - WRAP as i64
+    } else {
+        diff as i64
+    };
+    signed as f64 / 90_000.0
+}
+
+fn pes_pts(header: &PesHeader<'_>) -> Option<u64> {
+    let PesContents::Parsed(Some(packet)) = header.contents() else { return None };
+    match packet.pts_dts() {
+        Ok(PtsDts::PtsOnly(Ok(ts))) | Ok(PtsDts::Both { pts: Ok(ts), .. }) => Some(ts.value()),
+        _ => None,
+    }
 }
 
 impl demultiplex::DemuxContext for AvContext {
@@ -144,6 +178,11 @@ pub struct AvAudioConsumer;
 impl ElementaryStreamConsumer<AvContext> for AvAudioConsumer {
     fn start_stream(&mut self, _: &mut AvContext) {}
     fn begin_packet(&mut self, ctx: &mut AvContext, header: PesHeader<'_>) {
+        if ctx.audio_pts.is_none()
+            && let Some(pts) = pes_pts(&header)
+        {
+            ctx.audio_pts = Some(pts);
+        }
         if let PesContents::Parsed(Some(packet)) = header.contents() {
             ctx.audio.extend_from_slice(packet.payload());
         }
@@ -160,6 +199,9 @@ pub struct AvVideoConsumer;
 impl ElementaryStreamConsumer<AvContext> for AvVideoConsumer {
     fn start_stream(&mut self, _: &mut AvContext) {}
     fn begin_packet(&mut self, ctx: &mut AvContext, header: PesHeader<'_>) {
+        if let Some(pts) = pes_pts(&header) {
+            ctx.video_pes_pts.push(pts);
+        }
         if let PesContents::Parsed(Some(packet)) = header.contents() {
             ctx.video.extend_from_slice(packet.payload());
         }
@@ -171,9 +213,9 @@ impl ElementaryStreamConsumer<AvContext> for AvVideoConsumer {
     fn continuity_error(&mut self, _: &mut AvContext) {}
 }
 
-/// Extract both ADTS AAC audio and Annex-B H.264 video payloads from a muxed MPEG-TS
-/// live HLS segment.
-pub(crate) fn unpack_av(segment: &[u8]) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+/// Extract ADTS AAC audio, Annex-B H.264 video, and PES PTS timestamps from a muxed
+/// MPEG-TS live HLS segment.
+pub(crate) fn unpack_av_timed(segment: &[u8]) -> anyhow::Result<AvSegment> {
     let (packets, remainder) = segment.as_chunks::<{ Packet::SIZE }>();
     anyhow::ensure!(
         !packets.is_empty() && remainder.is_empty() && packets.iter().all(|packet| packet[0] == 0x47),
@@ -184,12 +226,26 @@ pub(crate) fn unpack_av(segment: &[u8]) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
     if ctx.audio.is_empty() && !ctx.seen_streams.is_empty() {
         log::debug!("mpeg-ts segment had no ADTS audio; PMT stream types: {:02X?}", ctx.seen_streams);
     }
-    Ok((ctx.audio, ctx.video))
+    Ok(AvSegment {
+        audio: ctx.audio,
+        video: ctx.video,
+        audio_pts: ctx.audio_pts,
+        video_pes_pts: ctx.video_pes_pts,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mpeg_pts_diff_handles_33bit_wrap() {
+        let wrap = 1u64 << 33;
+        assert!((mpeg_pts_diff_secs(90_000, 0) - 1.0).abs() < 1e-6);
+        assert!((mpeg_pts_diff_secs(0, 90_000) + 1.0).abs() < 1e-6);
+        assert!((mpeg_pts_diff_secs(45_000, wrap - 45_000) - 1.0).abs() < 1e-6);
+        assert!((mpeg_pts_diff_secs(wrap - 45_000, 45_000) + 1.0).abs() < 1e-6);
+    }
 
     #[test]
     fn a_missing_transport_packet_cannot_leave_a_partial_aac_frame() {

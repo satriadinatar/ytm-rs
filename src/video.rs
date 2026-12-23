@@ -568,18 +568,79 @@ pub(crate) fn yuv_to_image(yuv: &openh264::decoder::DecodedYUV) -> egui::ColorIm
     to_image(yuv, Colors::default())
 }
 
+/// Audio position that has actually left the speakers (decoded position minus local output
+/// buffer latency). Matches `lyric_latency()` so video stays aligned with heard sound.
+fn heard_secs(status: &AudioStatus) -> f64 {
+    status.position_smooth().saturating_sub(status.lyric_latency()).as_secs_f64()
+}
+
+/// Shared monotonic media clock for live HLS streams. Tracks the exact MPEG/audio PTS
+/// currently leaving the audio source (frozen during underrun silence) so video stays
+/// lip-synced across network stalls and dropped/skipped live segments.
+pub struct LiveClock {
+    origin: std::time::Instant,
+    active: AtomicBool,
+    in_underrun: AtomicBool,
+    pts_bits: std::sync::atomic::AtomicU64,
+    updated_us: std::sync::atomic::AtomicU64,
+}
+
+impl Default for LiveClock {
+    fn default() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+            active: AtomicBool::new(false),
+            in_underrun: AtomicBool::new(false),
+            pts_bits: std::sync::atomic::AtomicU64::new(0.0f64.to_bits()),
+            updated_us: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+impl LiveClock {
+    pub fn publish(&self, media_pts_secs: f64) {
+        self.pts_bits.store(media_pts_secs.to_bits(), Ordering::Relaxed);
+        self.updated_us.store(self.origin.elapsed().as_micros() as u64, Ordering::Relaxed);
+        self.in_underrun.store(false, Ordering::Relaxed);
+        self.active.store(true, Ordering::Release);
+    }
+
+    pub fn set_underrun(&self, underrun: bool) {
+        if underrun && !self.in_underrun.swap(true, Ordering::Relaxed) {
+            self.updated_us.store(self.origin.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn heard_secs(&self, status: &AudioStatus) -> f64 {
+        let latency = status.lyric_latency().as_secs_f64();
+        if !self.active.load(Ordering::Acquire) {
+            return heard_secs(status);
+        }
+        let base = f64::from_bits(self.pts_bits.load(Ordering::Relaxed));
+        let extrap = if status.playing.load(Ordering::Relaxed) && !self.in_underrun.load(Ordering::Relaxed) {
+            let now_us = self.origin.elapsed().as_micros() as u64;
+            let age_us = now_us.saturating_sub(self.updated_us.load(Ordering::Relaxed)).min(150_000);
+            (age_us as f64 / 1_000_000.0) * status.speed() as f64
+        } else {
+            0.0
+        };
+        base + extrap - latency
+    }
+}
+
 /// A video being decoded along with the audio. Stops when dropped.
 pub struct Player {
     shared: Arc<Shared>,
     status: Arc<AudioStatus>,
+    live_clock: Option<Arc<LiveClock>>,
     height: u32,
 }
 
 impl Player {
-    pub fn from_live(status: Arc<AudioStatus>, height: u32) -> (Self, LiveSink) {
+    pub fn from_live(status: Arc<AudioStatus>, live_clock: Arc<LiveClock>, height: u32) -> (Self, LiveSink) {
         let shared = Arc::new(Shared::default());
         let sink = LiveSink { shared: shared.clone() };
-        (Self { shared, status, height }, sink)
+        (Self { shared, status, live_clock: Some(live_clock), height }, sink)
     }
     pub fn start(stream: VideoStream, http: reqwest::Client, status: Arc<AudioStatus>) -> Self {
         let height = stream.height;
@@ -594,7 +655,7 @@ impl Player {
                 }
             })
             .expect("a thread for the video");
-        Self { shared, status, height }
+        Self { shared, status, live_clock: None, height }
     }
 
     /// How tall the stream it plays is: the quality it plays at.
@@ -604,7 +665,10 @@ impl Player {
 
     /// The frame to show now, if a newer one than the last is due.
     pub fn take_due(&self) -> Option<Frame> {
-        let now = self.status.position_smooth().as_secs_f64();
+        let now = match &self.live_clock {
+            Some(c) => c.heard_secs(&self.status),
+            None => heard_secs(&self.status),
+        };
         let mut frames = self.shared.frames.lock().unwrap();
         let mut due = None;
         while frames.front().is_some_and(|f| f.pts <= now) {
@@ -685,7 +749,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
     log::info!("video: {}x{}, {} fragments", stream.width, stream.height, fragments.len());
 
     let mut decoder = new_decoder(&track)?;
-    let mut next = fragment_at(&fragments, status.position_smooth().as_secs_f64());
+    let mut next = fragment_at(&fragments, heard_secs(status));
     let mut pending: BinaryHeap<Pts> = BinaryHeap::new();
     // The last frame out of the decoder: with none waiting to show, where the picture is.
     let mut last_out = fragments[next].start;
@@ -696,7 +760,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
     // The earliest frame still to show.
     let showing_from = |last_out: f64| shared.frames.lock().unwrap().front().map_or(last_out, |f| f.pts);
     'play: while !shared.stop.load(Ordering::Relaxed) {
-        let clock = status.position_smooth().as_secs_f64();
+        let clock = heard_secs(status);
         if let Some(at) = restart.take().or_else(|| seek_target(&fragments, next, clock, showing_from(last_out))) {
             next = at;
             last_out = fragments[at].start;
@@ -725,7 +789,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
             while let Some(sample) = samples.get(done).filter(|s| s.at + s.size <= bytes.len()) {
                 done += 1;
                 let data = &bytes[sample.at..sample.at + sample.size];
-                let clock = status.position_smooth().as_secs_f64();
+                let clock = heard_secs(status);
                 // Skipped through: on from the fragment the clock is in.
                 if let Some(at) = seek_target(&fragments, next - 1, clock, showing_from(last_out)) {
                     restart = Some(at);
@@ -749,7 +813,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
                     if shared.stop.load(Ordering::Relaxed) {
                         break 'play;
                     }
-                    let now = status.position_smooth().as_secs_f64();
+                    let now = heard_secs(status);
                     if let Some(at) = seek_target(&fragments, next - 1, now, showing_from(pts).min(pts)) {
                         restart = Some(at);
                         continue 'play;
@@ -1101,7 +1165,7 @@ mod tests {
         let rx = waiting_thread(shared.clone(), 2);
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
         let status = Arc::new(AudioStatus::default());
-        let player = Player { shared: shared.clone(), status, height: 0 };
+        let player = Player { shared: shared.clone(), status, live_clock: None, height: 0 };
         // Nothing due yet (the clock is at 0), but the thread is told to look again.
         assert!(player.take_due().is_none());
         drop(player);

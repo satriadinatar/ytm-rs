@@ -8,7 +8,7 @@
 
 mod transport;
 
-pub(crate) use transport::{unpack_audio, unpack_av};
+pub(crate) use transport::{mpeg_pts_diff_secs, unpack_audio, unpack_av_timed};
 
 use std::num::NonZero;
 use std::ops::Range;
@@ -102,8 +102,9 @@ pub(crate) fn adts_at(data: &[u8], off: usize) -> Option<Adts> {
     Some(Adts { payload: off + header..off + len, rate, channels, next: off + len })
 }
 
-/// Where a segment's frames start (after its ID3 tag), and the start time the tag gives.
-pub(crate) fn id3(data: &[u8]) -> (usize, Option<f64>) {
+/// Where a segment's frames start (after its ID3 tag), and the raw 33-bit 90 kHz start
+/// timestamp from `com.apple.streaming.transportStreamTimestamp`, if present.
+pub(crate) fn id3_pts(data: &[u8]) -> (usize, Option<u64>) {
     if data.len() < 10 || &data[..3] != b"ID3" {
         return (0, None);
     }
@@ -114,9 +115,15 @@ pub(crate) fn id3(data: &[u8]) -> (usize, Option<f64>) {
     let ts = tag.windows(TIMESTAMP_OWNER.len()).position(|w| w == TIMESTAMP_OWNER).and_then(|i| {
         let b = tag.get(i + TIMESTAMP_OWNER.len()..i + TIMESTAMP_OWNER.len() + 8)?;
         let pts = u64::from_be_bytes(b.try_into().ok()?) & ((1 << 33) - 1);
-        Some(pts as f64 / 90_000.0)
+        Some(pts)
     });
     (end, ts)
+}
+
+/// Where a segment's frames start (after its ID3 tag), and the start time the tag gives.
+pub(crate) fn id3(data: &[u8]) -> (usize, Option<f64>) {
+    let (end, ts) = id3_pts(data);
+    (end, ts.map(|pts| pts as f64 / 90_000.0))
 }
 
 pub(crate) fn channel_mask(n: u16) -> Channels {
