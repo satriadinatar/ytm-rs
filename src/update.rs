@@ -27,6 +27,10 @@
 //! A download is checked against the SHA-256 GitHub's API gives for it before it's
 //! unpacked or run, as is one kept from an earlier check.
 //!
+//! In this fork, Windows ignores the channels and versions: it downloads `ytm-rs.exe`
+//! from the fork's `local-build` release when its hash differs from the running exe's,
+//! and swaps it in place, installed copy and portable one alike.
+//!
 //! Release notes (the release's Markdown body) are kept per version: the one a check
 //! finds, and any other on request ([`Updater::notes`]), for the update dialog, the
 //! card shown after updating and Settings.
@@ -62,7 +66,13 @@ use sha2::{Digest, Sha256};
 
 const ALL_RELEASES: &str = "https://api.github.com/repos/grapedjuice/ytm-rs/releases";
 const BY_TAG: &str = "https://api.github.com/repos/grapedjuice/ytm-rs/releases/tags/v";
-pub const RELEASES: &str = "https://github.com/grapedjuice/ytm-rs/releases";
+pub const RELEASES: &str = "https://github.com/satriadinatar/ytm-rs/releases";
+
+/// This fork's Windows builds: one prerelease whose `ytm-rs.exe` is replaced by each
+/// new build, so the file's hash, not a version number, says whether it's a new one.
+const FORK_BUILD: &str = "https://api.github.com/repos/satriadinatar/ytm-rs/releases/tags/local-build";
+/// The exe's name, both as that release's asset and as the download.
+const FORK_ASSET: &str = "ytm-rs.exe";
 
 /// The first argument of the staged helper (see [`apply_main`]).
 const APPLY_FLAG: &str = "--apply-update";
@@ -355,10 +365,10 @@ pub fn portable_dir() -> Option<PathBuf> {
     dir.join("portable.txt").exists().then_some(dir)
 }
 
-/// Remove the exe a portable update replaced (it was still running then), and any
+/// Remove the exe an update replaced (it was still running then), and any
 /// new one a failed swap left beside it.
 pub fn clean_portable() {
-    if portable_dir().is_some()
+    if (cfg!(windows) || portable_dir().is_some())
         && let Ok(exe) = std::env::current_exe()
     {
         let _ = std::fs::remove_file(exe.with_extension("exe.old"));
@@ -694,6 +704,10 @@ impl Updater {
 
     async fn run(&self, nightly: bool) -> anyhow::Result<State> {
         let http = client()?;
+        // On Windows this fork updates from its own build, whatever the channel.
+        if cfg!(windows) {
+            return self.run_fork(&http).await;
+        }
         // The list, on stable too: GitHub's latest release is the one copies before 2.0.3
         // read, so it can stay the 2.0.3 that brings 2.0.2 back to 0.x while 0.x goes on.
         let feed = std::env::var("YTM_UPDATE_FEED").unwrap_or_else(|_| format!("{ALL_RELEASES}?per_page=30"));
@@ -792,6 +806,54 @@ impl Updater {
         Ok(State::Ready { version, installer: ready })
     }
 
+    /// Download the fork's build if it isn't the exe that's running.
+    async fn run_fork(&self, http: &reqwest::Client) -> anyhow::Result<State> {
+        let feed = std::env::var("YTM_UPDATE_FEED").unwrap_or_else(|_| FORK_BUILD.to_owned());
+        let release: serde_json::Value = github_api(http, &feed).await?.json().await?;
+        let Some((url, sum)) = fork_asset(&release) else {
+            log::info!("update: the fork's release has no {FORK_ASSET} with a SHA-256 yet");
+            return Ok(State::UpToDate);
+        };
+        if file_sha256(&std::env::current_exe()?)? == sum {
+            log::info!("update: this is the fork's latest build");
+            return Ok(State::UpToDate);
+        }
+        let version = format!("{}+{}", build_version(), sum.get(..7).unwrap_or(&sum));
+        if let Some(body) = release["body"].as_str() {
+            self.notes.lock().unwrap().insert(version.clone(), Some(body.to_owned()));
+        }
+        std::fs::create_dir_all(&self.dir)?;
+        let path = self.dir.join(FORK_ASSET);
+        if file_sha256(&path).ok().as_deref() != Some(sum.as_str()) {
+            log::info!("update: downloading {version}");
+            self.set(State::Downloading { version: version.clone(), percent: 0 });
+            let mut resp = http.get(url).send().await?.error_for_status()?;
+            let size = resp.content_length().unwrap_or(0);
+            let part = path.with_extension("part");
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&part)?);
+            let (mut got, mut shown) = (0u64, 0u8);
+            while let Some(chunk) = resp.chunk().await? {
+                std::io::Write::write_all(&mut file, &chunk)?;
+                got += chunk.len() as u64;
+                let percent = (got * 100).checked_div(size).map_or(0, |p| p.min(100) as u8);
+                if percent != shown {
+                    shown = percent;
+                    self.set(State::Downloading { version: version.clone(), percent });
+                }
+            }
+            std::io::Write::flush(&mut file)?;
+            drop(file);
+            let got = file_sha256(&part)?;
+            if got != sum {
+                let _ = std::fs::remove_file(&part);
+                anyhow::bail!("{FORK_ASSET}'s SHA-256 is {got}, not {sum}");
+            }
+            std::fs::rename(&part, &path)?;
+        }
+        log::info!("update: {version} ready at {}", path.display());
+        Ok(State::Ready { version, installer: path })
+    }
+
     /// Run the downloaded installer silently once this process has exited, then
     /// (if `relaunch`) start the updated app.
     pub fn install(&self, relaunch: bool) {
@@ -817,7 +879,8 @@ impl Updater {
 
     #[cfg(windows)]
     fn apply(&self, installer: &Path, exe: &Path, relaunch: bool) -> bool {
-        if portable_dir().is_some() {
+        // A downloaded exe (the portable build, or the fork's build) goes in place of this one.
+        if portable_dir().is_some() || installer.file_name().is_some_and(|n| n == FORK_ASSET) {
             return swap_exe(installer, exe, relaunch);
         }
         // Update the copy that's running, where it is (an all-users install asks for
@@ -870,7 +933,7 @@ fn all_users(dir: &Path) -> bool {
     (read.is_ok() && recorded.trim_end_matches('\\').eq_ignore_ascii_case(here.trim_end_matches('\\'))) || program_files.is_some_and(|p| dir.starts_with(p))
 }
 
-/// The portable update: Windows lets a running exe be renamed, so move this one aside
+/// The exe swap: Windows lets a running exe be renamed, so move this one aside
 /// and put the new one in its place (the next launch deletes the old one). The new one
 /// is copied beside it first, so the exe is only ever renamed: never missing or half
 /// written.
@@ -1016,6 +1079,13 @@ fn unzip_exe(zip: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     Ok(exe)
 }
 
+/// The download URL and SHA-256 of the exe in the fork's release. Without a hash
+/// there's nothing to check the download against, so it isn't offered.
+fn fork_asset(release: &serde_json::Value) -> Option<(String, String)> {
+    let asset = release["assets"].as_array()?.iter().find(|a| a["name"] == FORK_ASSET)?;
+    Some((asset["browser_download_url"].as_str()?.to_owned(), asset_sha256(asset)?))
+}
+
 /// A release asset's SHA-256 as GitHub's API gives it (`"digest": "sha256:<hex>"`), in
 /// lowercase hex.
 pub(crate) fn asset_sha256(asset: &serde_json::Value) -> Option<String> {
@@ -1095,7 +1165,7 @@ fn client() -> anyhow::Result<reqwest::Client> {
 
 #[cfg(test)]
 mod tests {
-    use super::{asset_sha256, deb_version, file_sha256, in_flatpak, launch_nightly, newer, pacman_package, pick_release, rate_limit_wait, rpm_package, wanted};
+    use super::{asset_sha256, deb_version, file_sha256, fork_asset, in_flatpak, launch_nightly, newer, pacman_package, pick_release, rate_limit_wait, rpm_package, wanted};
     use reqwest::{StatusCode, header::HeaderMap};
     use serde_json::json;
     use std::time::{Duration, UNIX_EPOCH};
@@ -1116,6 +1186,14 @@ mod tests {
         assert_eq!(end(StatusCode::FORBIDDEN, &[]), None);
         assert_eq!(end(StatusCode::FORBIDDEN, &[("x-ratelimit-remaining", "12")]), None);
         assert_eq!(end(StatusCode::NOT_FOUND, &spent), None);
+    }
+
+    #[test]
+    fn the_forks_exe_needs_a_hash() {
+        let release = |digest| json!({ "assets": [{ "name": "build.json" }, { "name": "ytm-rs.exe", "browser_download_url": "u", "digest": digest }] });
+        assert_eq!(fork_asset(&release(json!("sha256:AB"))), Some(("u".to_owned(), "ab".to_owned())));
+        assert_eq!(fork_asset(&release(json!(null))), None);
+        assert_eq!(fork_asset(&json!({ "assets": [] })), None);
     }
 
     #[test]
