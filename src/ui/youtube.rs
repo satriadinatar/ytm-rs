@@ -418,6 +418,11 @@ impl State {
         self.current_video = Some(video.clone());
     }
 
+    /// Currently playing YouTube video metadata, when it matches `current_id`.
+    pub(super) fn current_video(&self, current_id: Option<&str>) -> Option<&YtVideo> {
+        self.current_video.as_ref().filter(|v| current_id.is_none_or(|cid| v.id == cid))
+    }
+
     /// Ordered upcoming videos for the active YouTube video (active playlist/Mix queue
     /// first, otherwise Watch page recommendations).
     pub(super) fn up_next_videos(&self, current_id: Option<&str>) -> Vec<YtVideo> {

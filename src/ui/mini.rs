@@ -4343,9 +4343,111 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
     }
 }
 
-/// Collapsible Up Next drawer inside Video PiP: always rendered below the video, with a
-/// YouTube-style header (count, Autoplay, Shuffle, Close), virtualized lightweight rows,
-/// subtle bottom edge fade, and a draggable bottom resize handle.
+/// Row background (and left accent bar when active) for the Video PiP Up Next drawer.
+fn paint_pip_row_bg(ui: &Ui, rect: Rect, hovered: bool, active: bool, accent: Color32) {
+    if active {
+        let alpha = if hovered { 0.22 } else { 0.14 };
+        ui.painter().rect_filled(rect, 6.0, accent.gamma_multiply(alpha));
+        let bar = Rect::from_min_max(pos2(rect.left() + 1.0, rect.top() + 8.0), pos2(rect.left() + 3.5, rect.bottom() - 8.0));
+        ui.painter().rect_filled(bar, 1.5, accent);
+    } else if hovered {
+        ui.painter().rect_filled(rect, 6.0, theme::glass(0.10));
+    }
+}
+
+/// Dark scrim + play/pause glyph over the currently playing row's thumbnail.
+fn paint_pip_active_art(ui: &Ui, art: Rect, playing: bool) {
+    ui.painter().rect_filled(art, theme::thumb_radius(), Color32::from_black_alpha(120));
+    let glyph = if playing { icon::PAUSE } else { icon::PLAY };
+    icon_at(ui, art.center(), glyph, 14.0, Color32::WHITE);
+}
+
+/// Video PiP queue list for non-YouTube tracks: includes the currently playing track at the
+/// top (highlighted) followed by the remaining queue, unlike the Audio Strip's `up_next_list`
+/// which omits the current track because the strip itself always shows it.
+fn pip_queue_list(app: &mut App, ui: &mut Ui, area: Rect) {
+    let start = app.queue.index.unwrap_or(0);
+    let len = app.queue.entries.len();
+    let entries = &app.queue.entries;
+    let key = up_next_key(app.queue.index, len, |i| {
+        entries.get(i).map(|e| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            e.track.id.hash(&mut h);
+            h.finish()
+        })
+    });
+    let key_id = ui.scope_id().with("pip-queue-key");
+    let moved = ui.ctx().data_mut(|d| {
+        let was = d.get_temp::<u64>(key_id);
+        d.insert_temp(key_id, key);
+        was.is_some_and(|was| was != key)
+    });
+    if start >= len {
+        text_at(ui, area.min + vec2(14.0, 12.0), crate::tr!("ui-empty-queue"), theme::regular(12.5), theme::text_dim(), area.width() - 28.0);
+        return;
+    }
+    let accent = app.accent_color();
+    let playing = app.playing() || app.buffering;
+    let cur_idx = app.queue.index;
+    let mut list = ui.new_child(egui::UiBuilder::new().max_rect(area.shrink2(vec2(6.0, 4.0))));
+    list.spacing_mut().item_spacing.y = 2.0;
+    let mut jump = None;
+    let mut toggle = false;
+    let row_h = 46.0;
+    let mut scroll = egui::ScrollArea::vertical().id_salt("pip-queue-up-next").auto_shrink(false);
+    if moved {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+    scroll.show_rows(&mut list, row_h, len - start, |ui, rows| {
+        for i in rows.map(|r| r + start) {
+            let t = &app.queue.entries[i].track;
+            let is_cur = cur_idx == Some(i);
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+            if !ui.is_rect_visible(rect) {
+                continue;
+            }
+            let mut resp = named(resp, &super::widgets::song_name(&t.title, t.explicit)).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if is_cur {
+                resp = resp.on_hover_text(crate::tr!("ui-now-playing"));
+            }
+            let art = Rect::from_min_size(pos2(rect.left() + 6.0, rect.top() + 4.0), Vec2::splat(row_h - 8.0));
+            paint_pip_row_bg(ui, rect, resp.hovered(), is_cur, accent);
+            paint_cover(ui, art, &t.thumbs, theme::thumb_radius(), 1.0);
+            if is_cur {
+                paint_pip_active_art(ui, art, playing);
+            }
+            let x = art.right() + 10.0;
+            let dur = t.duration.map(fmt_time);
+            let right_w = if dur.is_some() { 48.0 } else { 8.0 };
+            let w = (rect.right() - x - right_w).max(20.0);
+            let title_col = if is_cur { accent } else { theme::text() };
+            let artists = t.artist_line();
+            text_at(ui, pos2(x, rect.top() + 6.0), &t.title, theme::semibold(12.0), title_col, w);
+            text_at(ui, pos2(x, rect.top() + 24.0), &artists, theme::regular(11.0), theme::text_dim(), w);
+            if let Some(d) = dur {
+                text_at(ui, pos2(rect.right() - 44.0, rect.top() + 16.0), &d, theme::regular(10.5), theme::text_faint(), 40.0);
+            }
+            if resp.clicked() {
+                if is_cur {
+                    toggle = true;
+                } else {
+                    jump = Some(i);
+                }
+            }
+        }
+    });
+    if toggle {
+        app.toggle();
+    } else if let Some(i) = jump {
+        app.actions.push(Action::QueueJump(i));
+    }
+}
+
+/// Collapsible Up Next drawer inside Video PiP: opens above or below the video with a
+/// YouTube-style header (count, Autoplay, Shuffle, Close), shows the currently playing item
+/// highlighted at the top followed by upcoming items, a subtle bottom edge fade, and a
+/// draggable resize handle.
 fn pip_up_next_list(app: &mut App, ui: &mut Ui, area: Rect) {
     let cur_id = app.current_id().map(str::to_owned);
     let is_yt = cur_id.as_deref().is_some_and(|id| app.is_youtube_playing(id));
@@ -4365,6 +4467,25 @@ fn pip_up_next_list(app: &mut App, ui: &mut Ui, area: Rect) {
     ui.painter().rect_filled(hdr, 0.0, theme::panel(0.98));
     ui.painter().line_segment([pos2(hdr.left(), hdr.bottom()), pos2(hdr.right(), hdr.bottom())], egui::Stroke::new(1.0, theme::glass(0.08)));
 
+    let current_yt = if is_yt {
+        app.yt.current_video(cur_id.as_deref()).cloned().or_else(|| {
+            app.current().filter(|t| cur_id.as_deref() == Some(t.id.as_str())).map(|t| crate::youtube::YtVideo {
+                id: t.id.clone(),
+                title: t.title.clone(),
+                channel: t.artist_line(),
+                channel_id: None,
+                channel_avatar: None,
+                meta: String::new(),
+                duration_text: if app.is_live_playing(&t.id) { String::new() } else { t.duration.map(fmt_time).unwrap_or_default() },
+                duration_secs: t.duration,
+                is_live: app.is_live_playing(&t.id),
+                percent_watched: None,
+                thumbs: t.thumbs.clone(),
+            })
+        })
+    } else {
+        None
+    };
     let items_yt = if is_yt { app.yt.up_next_videos(cur_id.as_deref()) } else { Vec::new() };
     let count_text = if is_yt {
         format!("{} · {}", crate::tr!("ui-up-next"), items_yt.len())
@@ -4423,29 +4544,51 @@ fn pip_up_next_list(app: &mut App, ui: &mut Ui, area: Rect) {
     });
 
     let body = Rect::from_min_max(pos2(area.left(), hdr.bottom()), pos2(area.right(), body_bottom.max(hdr.bottom() + 20.0)));
+    let has_cur = current_yt.is_some();
+    let total_yt = usize::from(has_cur) + items_yt.len();
     if !is_yt {
-        up_next_list(app, ui, body);
-    } else if items_yt.is_empty() {
+        pip_queue_list(app, ui, body);
+    } else if total_yt == 0 {
         text_at(ui, body.min + vec2(14.0, 12.0), crate::tr!("ui-empty-queue"), theme::regular(12.5), theme::text_dim(), body.width() - 28.0);
     } else {
+        let key_id = ui.scope_id().with("pip-yt-cur-key");
+        let moved = ui.ctx().data_mut(|d| {
+            let was = d.get_temp::<Option<String>>(key_id);
+            d.insert_temp(key_id, cur_id.clone());
+            was.is_some_and(|was| was != cur_id)
+        });
+        let accent = app.accent_color();
+        let playing = app.playing() || app.buffering;
         let mut list = ui.new_child(egui::UiBuilder::new().max_rect(body.shrink2(vec2(6.0, 4.0))));
         list.spacing_mut().item_spacing.y = 2.0;
         let mut pick = None;
+        let mut toggle = false;
         let row_h = 46.0;
-        egui::ScrollArea::vertical().id_salt("pip-yt-up-next").auto_shrink(false).show_rows(&mut list, row_h, items_yt.len(), |ui, rows| {
+        let mut scroll = egui::ScrollArea::vertical().id_salt("pip-yt-up-next").auto_shrink(false);
+        if moved {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll.show_rows(&mut list, row_h, total_yt, |ui, rows| {
             for i in rows {
-                let v = &items_yt[i];
+                let is_cur = has_cur && i == 0;
+                let Some(v) = (if is_cur { current_yt.as_ref() } else { items_yt.get(i - usize::from(has_cur)) }) else {
+                    continue;
+                };
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
                 if !ui.is_rect_visible(rect) {
                     continue;
                 }
-                let resp = named(resp, &v.title).on_hover_cursor(egui::CursorIcon::PointingHand);
-                if resp.hovered() {
-                    ui.painter().rect_filled(rect, 6.0, theme::glass(0.10));
+                let mut resp = named(resp, &v.title).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if is_cur {
+                    resp = resp.on_hover_text(crate::tr!("ui-now-playing"));
                 }
                 let tw = ((row_h - 8.0) * 16.0 / 9.0).round();
-                let art = Rect::from_min_size(rect.min + Vec2::splat(4.0), vec2(tw, row_h - 8.0));
+                let art = Rect::from_min_size(pos2(rect.left() + 6.0, rect.top() + 4.0), vec2(tw, row_h - 8.0));
+                paint_pip_row_bg(ui, rect, resp.hovered(), is_cur, accent);
                 widgets::paint_yt_thumb(ui, art, &v.thumbs, theme::thumb_radius(), 1.0);
+                if is_cur {
+                    paint_pip_active_art(ui, art, playing);
+                }
                 if v.is_live {
                     let dot = pos2(art.right() - 8.0, art.bottom() - 8.0);
                     ui.painter().circle_filled(dot, 3.5, Color32::from_rgb(0xE0, 0x24, 0x24));
@@ -4453,18 +4596,25 @@ fn pip_up_next_list(app: &mut App, ui: &mut Ui, area: Rect) {
                 let x = art.right() + 10.0;
                 let right_w = if v.duration_text.is_empty() { 8.0 } else { 48.0 };
                 let w = (rect.right() - x - right_w).max(20.0);
-                text_at(ui, pos2(x, rect.top() + 6.0), &v.title, theme::semibold(12.0), theme::text(), w);
+                let title_col = if is_cur { accent } else { theme::text() };
+                text_at(ui, pos2(x, rect.top() + 6.0), &v.title, theme::semibold(12.0), title_col, w);
                 text_at(ui, pos2(x, rect.top() + 24.0), &v.channel, theme::regular(11.0), theme::text_dim(), w);
                 if !v.duration_text.is_empty() {
                     let col = if v.is_live { theme::RED } else { theme::text_faint() };
                     text_at(ui, pos2(rect.right() - 44.0, rect.top() + 16.0), &v.duration_text, theme::regular(10.5), col, 40.0);
                 }
                 if resp.clicked() {
-                    pick = Some(v.clone());
+                    if is_cur {
+                        toggle = true;
+                    } else {
+                        pick = Some(v.clone());
+                    }
                 }
             }
         });
-        if let Some(video) = pick {
+        if toggle {
+            app.toggle();
+        } else if let Some(video) = pick {
             app.play_youtube_with_history(video, false, true);
         }
     }
