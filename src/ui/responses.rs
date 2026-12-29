@@ -305,7 +305,7 @@ impl App {
                     && allow_60fps == eff_60
                 {
                     let none = stream.is_none();
-                    *player = stream.map(|s| crate::video::Player::start(s, self.backend.http(), self.audio.status.clone()));
+                    *player = stream.map(|s| crate::video::Player::start(s, self.backend.http(), self.audio.status.clone(), self.backend.visionos_hls_flag()));
                     if none {
                         // Not the picture from before a change of quality, frozen.
                         self.video_frame = None;

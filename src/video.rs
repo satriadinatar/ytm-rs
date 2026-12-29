@@ -16,7 +16,7 @@ use openh264::decoder::{Decoder, DecoderConfig, Flush};
 use openh264::formats::YUVSource;
 
 use crate::audio::AudioStatus;
-use crate::innertube::VideoStream;
+use crate::innertube::{VideoSource, VideoStream};
 
 /// Frames kept ready: under half a second, about 30 MB at 720p.
 const READY: usize = 12;
@@ -642,14 +642,14 @@ impl Player {
         let sink = LiveSink { shared: shared.clone() };
         (Self { shared, status, live_clock: Some(live_clock), height }, sink)
     }
-    pub fn start(stream: VideoStream, http: reqwest::Client, status: Arc<AudioStatus>) -> Self {
+    pub fn start(stream: VideoStream, http: reqwest::Client, status: Arc<AudioStatus>, visionos_hls: Arc<AtomicBool>) -> Self {
         let height = stream.height;
         let shared = Arc::new(Shared::default());
         let (s, clock) = (shared.clone(), status.clone());
         std::thread::Builder::new()
             .name("video".into())
             .spawn(move || {
-                if let Err(e) = run(&stream, &http, &clock, &s) {
+                if let Err(e) = run(&stream, &http, &clock, &s, &visionos_hls) {
                     log::warn!("video: {e:#}");
                     s.failed.store(true, Ordering::Relaxed);
                 }
@@ -734,19 +734,53 @@ fn to_image(yuv: &openh264::decoder::DecodedYUV, colors: Colors) -> egui::ColorI
     egui::ColorImage { size: [w, h], source_size: egui::vec2(w as f32, h as f32), pixels }
 }
 
-fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, shared: &Shared) -> anyhow::Result<()> {
+fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, shared: &Shared, visionos_hls: &AtomicBool) -> anyhow::Result<()> {
     crate::boost_media_thread(false);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    match &stream.source {
+        VideoSource::Mp4 { url, init_end, index, hls_master_url, max_height, allow_60fps } => {
+            match run_mp4(&rt, stream.width, stream.height, url, *init_end, *index, http, status, shared) {
+                Ok(()) => Ok(()),
+                Err(e) if is_forbidden(&e) && !shared.stop.load(Ordering::Relaxed) => {
+                    if !visionos_hls.swap(true, Ordering::Relaxed) {
+                        log::warn!("visionOS video MP4 streams are refused here (403); using HLS video from now on");
+                    }
+                    let Some(master) = hls_master_url else { return Err(e) };
+                    log::warn!("video: MP4 refused with 403; falling back to visionOS HLS video");
+                    let hls = rt.block_on(crate::innertube::hls_video_from_master(http, master, *max_height, *allow_60fps))?;
+                    let VideoSource::Hls { segments, fps } = hls.source else { return Err(e) };
+                    shared.frames.lock().unwrap().clear();
+                    run_hls(&rt, hls.width, hls.height, &segments, fps, http, status, shared)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        VideoSource::Hls { segments, fps } => run_hls(&rt, stream.width, stream.height, segments, *fps, http, status, shared),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mp4(
+    rt: &tokio::runtime::Runtime,
+    width: u32,
+    height: u32,
+    mp4_url: &str,
+    init_end: u64,
+    index_range: (u64, u64),
+    http: &reqwest::Client,
+    status: &AudioStatus,
+    shared: &Shared,
+) -> anyhow::Result<()> {
     // One for all of the video's requests: once on the second host, each goes there.
-    let url = RefCell::new(stream.url.clone());
-    let download = |from: u64, to: u64| Download { rt: &rt, http, url: &url, from, to, resp: None, tries: 0 };
+    let url = RefCell::new(mp4_url.to_owned());
+    let download = |from: u64, to: u64| Download { rt, http, url: &url, from, to, resp: None, tries: 0 };
     // The header and the index after it, in one request.
-    let start = download(0, stream.index.1).all()?;
-    let head = start.get(..=stream.init_end as usize).ok_or_else(|| anyhow::anyhow!("short header"))?;
-    let index = start.get(stream.index.0 as usize..).ok_or_else(|| anyhow::anyhow!("short index"))?;
+    let start = download(0, index_range.1).all()?;
+    let head = start.get(..=init_end as usize).ok_or_else(|| anyhow::anyhow!("short header"))?;
+    let index = start.get(index_range.0 as usize..).ok_or_else(|| anyhow::anyhow!("short index"))?;
     let track = parse_track(find(head, &["moov"]).ok_or_else(|| anyhow::anyhow!("no moov"))?).ok_or_else(|| anyhow::anyhow!("not H.264 in MP4"))?;
-    let fragments = find(index, &["sidx"]).and_then(|s| parse_index(s, stream.index.1 + 1)).filter(|f| !f.is_empty()).ok_or_else(|| anyhow::anyhow!("no index"))?;
-    log::info!("video: {}x{}, {} fragments", stream.width, stream.height, fragments.len());
+    let fragments = find(index, &["sidx"]).and_then(|s| parse_index(s, index_range.1 + 1)).filter(|f| !f.is_empty()).ok_or_else(|| anyhow::anyhow!("no index"))?;
+    log::info!("video: {width}x{height}, {} fragments", fragments.len());
 
     let mut decoder = new_decoder(&track)?;
     let mut next = fragment_at(&fragments, heard_secs(status));
@@ -836,6 +870,171 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
     Ok(())
 }
 
+fn hls_segment_at(segments: &[(f64, f64, String)], secs: f64) -> usize {
+    segments.partition_point(|(start, _, _)| *start <= secs).saturating_sub(1).min(segments.len() - 1)
+}
+
+fn hls_seek_target(segments: &[(f64, f64, String)], current: usize, clock: f64, showing_from: f64) -> Option<usize> {
+    let at = hls_segment_at(segments, clock);
+    (clock < showing_from - SEEK_BACK || (at > current && current < segments.len())).then_some(at)
+}
+
+fn download_hls_segment(rt: &tokio::runtime::Runtime, http: &reqwest::Client, seg_url: &str) -> anyhow::Result<bytes::Bytes> {
+    let mut url = seg_url.to_owned();
+    let mut tries = 0u32;
+    loop {
+        let got = rt.block_on(async {
+            anyhow::Ok(
+                http.get(&url)
+                    .header("User-Agent", crate::innertube::UA)
+                    .timeout(Duration::from_secs(20))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .bytes()
+                    .await?,
+            )
+        });
+        match got {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) => {
+                if let Some(next) = unresponsive(&e).then(|| crate::stream::second_host(&url)).flatten() {
+                    log::warn!("video HLS host unreachable, trying YouTube's alternate host");
+                    url = next;
+                    continue;
+                }
+                tries += 1;
+                if is_forbidden(&e) || tries >= 3 {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_hls(
+    rt: &tokio::runtime::Runtime,
+    width: u32,
+    height: u32,
+    segments: &[(f64, f64, String)],
+    fps: f64,
+    http: &reqwest::Client,
+    status: &AudioStatus,
+    shared: &Shared,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(!segments.is_empty(), "empty HLS video segments");
+    log::info!("video: HLS {width}x{height}, {} segments", segments.len());
+    let step = if fps.is_finite() && fps >= 10.0 { 1.0 / fps } else { 1.0 / 30.0 };
+    let new_hls_decoder = || {
+        Decoder::with_api_config(OpenH264API::from_source(), DecoderConfig::new().flush_after_decode(Flush::NoFlush))
+            .map_err(|e| anyhow::anyhow!("H.264 decoder: {e}"))
+    };
+
+    let mut decoder = new_hls_decoder()?;
+    let mut next = hls_segment_at(segments, heard_secs(status));
+    let mut pending_pts: VecDeque<f64> = VecDeque::new();
+    let mut last_out = segments[next].0;
+    let mut restart = None;
+    let mut waiting_since = Some((std::time::Instant::now(), segments[next].0));
+    // Anchor `(base_pts_90k, base_time_secs)` so all MPEG-TS PES timestamps map cleanly to
+    // the song's timeline (even when the stream starts at an arbitrary PTS like 10.0 s).
+    let mut pts_anchor: Option<(u64, f64)> = None;
+    let showing_from = |last_out: f64| shared.frames.lock().unwrap().front().map_or(last_out, |f| f.pts);
+
+    'play: while !shared.stop.load(Ordering::Relaxed) {
+        let clock = heard_secs(status);
+        if let Some(at) = restart.take().or_else(|| hls_seek_target(segments, next, clock, showing_from(last_out))) {
+            next = at;
+            last_out = segments[at].0;
+            waiting_since = Some((std::time::Instant::now(), clock));
+            decoder = new_hls_decoder()?;
+            pending_pts.clear();
+            shared.frames.lock().unwrap().clear();
+        }
+        if next >= segments.len() {
+            shared.nap(|_| true, LOOK_EVERY);
+            continue;
+        }
+        if shared.frames.lock().unwrap().len() >= READY {
+            shared.nap(|f| f.len() >= READY, LOOK_EVERY);
+            continue;
+        }
+        let (seg_start, _, ref seg_url) = segments[next];
+        next += 1;
+        let bytes = download_hls_segment(rt, http, seg_url)?;
+        if shared.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let av = crate::hls::unpack_av_timed(&bytes)?;
+        if av.video.is_empty() {
+            continue;
+        }
+        if !av.video_pes_pts.is_empty() {
+            let min_raw = av.video_pes_pts.iter().copied().min().unwrap();
+            let (base_pts, base_time) = match pts_anchor {
+                Some((bp, bt)) if (bt + crate::hls::mpeg_pts_diff_secs(min_raw, bp) - seg_start).abs() <= 2.0 => (bp, bt),
+                _ => {
+                    pts_anchor = Some((min_raw, seg_start));
+                    (min_raw, seg_start)
+                }
+            };
+            let mut seg_pts: Vec<f64> = av
+                .video_pes_pts
+                .iter()
+                .map(|&p| base_time + crate::hls::mpeg_pts_diff_secs(p, base_pts))
+                .collect();
+            if !seg_pts.windows(2).all(|w| w[1] >= w[0]) {
+                seg_pts.sort_by(f64::total_cmp);
+            }
+            pending_pts.extend(seg_pts.iter().copied());
+            let max_queued = seg_pts.len() + 8;
+            if pending_pts.len() > max_queued {
+                let drop = pending_pts.len() - (seg_pts.len() + 4);
+                pending_pts.drain(..drop);
+            }
+        }
+        let mut fallback_pts = seg_start;
+        for nal in openh264::nal_units(&av.video) {
+            if shared.stop.load(Ordering::Relaxed) {
+                break 'play;
+            }
+            let clock = heard_secs(status);
+            if let Some(at) = hls_seek_target(segments, next - 1, clock, showing_from(last_out)) {
+                restart = Some(at);
+                continue 'play;
+            }
+            let Ok(Some(yuv)) = decoder.decode(nal) else { continue };
+            let pts = pending_pts.pop_front().unwrap_or(fallback_pts);
+            fallback_pts = pts + step;
+            last_out = pts;
+            if pts < clock - LATE {
+                continue;
+            }
+            let frame = Frame { pts, image: to_image(&yuv, Colors::default()) };
+            loop {
+                if shared.stop.load(Ordering::Relaxed) {
+                    break 'play;
+                }
+                let now = heard_secs(status);
+                if let Some(at) = hls_seek_target(segments, next - 1, now, showing_from(pts).min(pts)) {
+                    restart = Some(at);
+                    continue 'play;
+                }
+                if shared.frames.lock().unwrap().len() < READY {
+                    break;
+                }
+                shared.nap(|f| f.len() >= READY, LOOK_EVERY);
+            }
+            shared.frames.lock().unwrap().push_back(frame);
+            if let Some((since, from)) = waiting_since.take() {
+                log::info!("video: HLS picture {:.0} ms after starting at {from:.1} s", since.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Where to start decoding over when the clock has jumped: back before what's waiting to
 /// show, or on past the fragment being decoded, `current` (decoding the rest of it would
 /// only make pictures too late to show, and each fragment starts with one of its own).
@@ -908,6 +1107,9 @@ impl Download<'_> {
                         *self.url.borrow_mut() = next;
                         continue;
                     }
+                    if is_forbidden(&e) {
+                        return Err(e);
+                    }
                     self.tries += 1;
                     if self.tries >= 3 {
                         return Err(e);
@@ -922,6 +1124,12 @@ impl Download<'_> {
         while self.more(&mut buf)? {}
         Ok(buf)
     }
+}
+
+fn is_forbidden(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<reqwest::Error>()
+        .and_then(reqwest::Error::status)
+        .is_some_and(|s| s == reqwest::StatusCode::FORBIDDEN)
 }
 
 /// Refused, or nothing in the request's 30 s: worth the second host. A status (a 403 for
@@ -1500,5 +1708,25 @@ mod tests {
         assert_eq!(uv, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)));
         // All black: can't tell.
         assert_eq!(content_uv(&framed(egui::Rect::NOTHING)), None);
+    }
+
+    #[test]
+    fn hls_segment_lookup_and_seek_target() {
+        let segs = vec![
+            (0.0, 5.0, "https://s/0.ts".to_owned()),
+            (5.0, 5.0, "https://s/1.ts".to_owned()),
+            (10.0, 5.0, "https://s/2.ts".to_owned()),
+            (15.0, 5.0, "https://s/3.ts".to_owned()),
+        ];
+        assert_eq!(hls_segment_at(&segs, 0.0), 0);
+        assert_eq!(hls_segment_at(&segs, 4.99), 0);
+        assert_eq!(hls_segment_at(&segs, 5.0), 1);
+        assert_eq!(hls_segment_at(&segs, 99.0), 3);
+        // Normal playback inside segment 1: no seek.
+        assert_eq!(hls_seek_target(&segs, 1, 7.0, 6.8), None);
+        // Seek forward to segment 3 while decoding segment 1.
+        assert_eq!(hls_seek_target(&segs, 1, 16.0, 6.8), Some(3));
+        // Seek backward past SEEK_BACK.
+        assert_eq!(hls_seek_target(&segs, 2, 2.0, 10.5), Some(0));
     }
 }

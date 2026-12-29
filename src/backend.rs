@@ -1581,6 +1581,12 @@ impl Backend {
         crate::proxy::http()
     }
 
+    /// Session flag set once YouTube refuses visionOS file URLs past 1 MiB (403); shared
+    /// with `video::Player` so video can switch future plays to HLS too.
+    pub fn visionos_hls_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.visionos_hls.clone()
+    }
+
     /// Attach a `video::Player` to the currently running live stream for `video_id`, if any.
     pub fn attach_live(&self, video_id: &str) -> Option<crate::video::Player> {
         let guard = self.live_hub.lock().unwrap();
@@ -2330,7 +2336,11 @@ impl Backend {
                     }
                 }
                 Req::VideoStream { video_id, max_height, allow_60fps } => {
-                    let found = async { innertube::video_stream(&self.http(), &video_id, &api.visitor_data(false).await?, max_height.into(), allow_60fps).await }.await;
+                    let prefer_hls = self.visionos_hls.load(Ordering::Relaxed);
+                    let found = async {
+                        innertube::video_stream(&self.http(), &video_id, &api.visitor_data(false).await?, max_height.into(), allow_60fps, prefer_hls).await
+                    }
+                    .await;
                     if let Err(e) = &found {
                         log::warn!("video of {video_id}: {e:#}");
                     }

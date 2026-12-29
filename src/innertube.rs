@@ -202,16 +202,36 @@ fn hls_segments(media: &str) -> (Vec<(f64, String)>, f64) {
     (out, at)
 }
 
-/// A video's H.264 in fragmented MP4, the only video this app decodes.
+/// How a VOD video's H.264 frames are fetched.
+#[derive(Clone, Debug, PartialEq)]
+pub enum VideoSource {
+    /// Fragmented H.264 MP4 served via byte-range requests.
+    Mp4 {
+        url: String,
+        /// Last byte of the header.
+        init_end: u64,
+        /// First and last byte of the fragment index.
+        index: (u64, u64),
+        /// VisionOS HLS master playlist URL from the same player response, for seamless
+        /// mid-playback fallback when YouTube refuses MP4 byte-ranges with HTTP 403.
+        hls_master_url: Option<String>,
+        max_height: u64,
+        allow_60fps: bool,
+    },
+    /// VOD HLS MPEG-TS H.264 segments (bypasses visionOS 403 PO token gate).
+    Hls {
+        /// `(start_secs, duration_secs, absolute_segment_url)`.
+        segments: Vec<(f64, f64, String)>,
+        fps: f64,
+    },
+}
+
+/// A video's H.264 stream (fragmented MP4 or VOD HLS MPEG-TS), the only video this app decodes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VideoStream {
-    pub url: String,
     pub width: u32,
     pub height: u32,
-    /// Last byte of the header.
-    pub init_end: u64,
-    /// First and last byte of the fragment index.
-    pub index: (u64, u64),
+    pub source: VideoSource,
 }
 
 /// The best of `formats` at most `max_height` tall. Full window (`allow_60fps`) prefers
@@ -233,14 +253,138 @@ fn pick_video(formats: &[Value], max_height: u64, allow_60fps: bool) -> Option<V
         })
         .and_then(|f| {
             let (_, init_end) = range(&f["initRange"])?;
-            Some(VideoStream { url: f["url"].as_str()?.to_owned(), width: f["width"].as_u64()? as u32, height: f["height"].as_u64()? as u32, init_end, index: range(&f["indexRange"])? })
+            Some(VideoStream {
+                width: f["width"].as_u64()? as u32,
+                height: f["height"].as_u64()? as u32,
+                source: VideoSource::Mp4 {
+                    url: f["url"].as_str()?.to_owned(),
+                    init_end,
+                    index: range(&f["indexRange"])?,
+                    hls_master_url: None,
+                    max_height,
+                    allow_60fps,
+                },
+            })
         })
 }
 
-pub async fn video_stream(http: &reqwest::Client, video_id: &str, visitor_data: &str, max_height: u64, allow_60fps: bool) -> anyhow::Result<VideoStream> {
+/// Parse a VOD HLS MPEG-TS video media playlist into `(start_secs, duration_secs, url)`.
+fn parse_vod_hls_video_playlist(text: &str, base: &reqwest::Url) -> anyhow::Result<Vec<(f64, f64, String)>> {
+    anyhow::ensure!(
+        !text.lines().map(str::trim).any(|line| {
+            line.starts_with("#EXT-X-MAP:")
+                || line.starts_with("#EXT-X-BYTERANGE:")
+                || line.strip_prefix("#EXT-X-KEY:").is_some_and(|key| key != "METHOD=NONE")
+        }),
+        "unsupported HLS video playlist (fMP4/byterange/encrypted)"
+    );
+    let mut out = Vec::new();
+    let mut at = 0.0;
+    let mut dur = None;
+    for line in text.lines().map(str::trim) {
+        if let Some(d) = line.strip_prefix("#EXTINF:") {
+            let secs = d.split(',').next().unwrap_or_default().trim().parse::<f64>().unwrap_or(0.0);
+            dur = Some(if secs.is_finite() && secs >= 0.0 { secs } else { 0.0 });
+        } else if !line.is_empty() && !line.starts_with('#') {
+            let d = dur.take().unwrap_or(0.0);
+            let url = base.join(line)?;
+            anyhow::ensure!(matches!(url.scheme(), "http" | "https"), "unsupported HLS video segment URL");
+            out.push((at, d, url.into()));
+            at += d;
+        }
+    }
+    anyhow::ensure!(!out.is_empty(), "empty HLS video playlist");
+    Ok(out)
+}
+
+/// Resolve a VOD H.264 HLS video stream from a visionOS master manifest URL.
+pub async fn hls_video_from_master(
+    http: &reqwest::Client,
+    master_url: &str,
+    max_height: u64,
+    allow_60fps: bool,
+) -> anyhow::Result<VideoStream> {
+    let master_resp = http
+        .get(master_url)
+        .header("User-Agent", UA)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await?
+        .error_for_status()?;
+    let base = master_resp.url().clone();
+    let master_text = master_resp.text().await?;
+    let candidates = crate::live::pick_variants(&master_text, &base, max_height.min(u32::MAX as u64) as u32, allow_60fps);
+    anyhow::ensure!(!candidates.is_empty(), "no playable H.264 variant in HLS manifest");
+
+    let mut last_err = None;
+    for v in candidates.into_iter().take(4) {
+        let media = async {
+            let r = http
+                .get(&v.url)
+                .header("User-Agent", UA)
+                .timeout(std::time::Duration::from_secs(10))
+                .send()
+                .await?
+                .error_for_status()?;
+            let mbase = r.url().clone();
+            let text = r.text().await?;
+            parse_vod_hls_video_playlist(&text, &mbase)
+        }
+        .await;
+        match media {
+            Ok(segments) => {
+                return Ok(VideoStream {
+                    width: v.width,
+                    height: v.height,
+                    source: VideoSource::Hls { segments, fps: v.fps },
+                });
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no playable MPEG-TS H.264 HLS video variant")))
+}
+
+pub async fn video_stream(
+    http: &reqwest::Client,
+    video_id: &str,
+    visitor_data: &str,
+    max_height: u64,
+    allow_60fps: bool,
+    prefer_hls: bool,
+) -> anyhow::Result<VideoStream> {
     let resp = player(http, video_id, visitor_data).await?;
+    let hls_master_url = resp["streamingData"]["hlsManifestUrl"].as_str().map(str::to_owned);
+
+    if prefer_hls && let Some(master) = &hls_master_url {
+        match hls_video_from_master(http, master, max_height, allow_60fps).await {
+            Ok(stream) => {
+                if let VideoSource::Hls { ref segments, fps } = stream.source {
+                    log::info!("visionOS: {video_id} HLS video {}x{}@{fps:.0}fps ({} segments)", stream.width, stream.height, segments.len());
+                }
+                return Ok(stream);
+            }
+            Err(e) => log::warn!("visionOS: {video_id} HLS video failed, trying MP4: {e:#}"),
+        }
+    }
+
     let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
-    pick_video(formats, max_height, allow_60fps).ok_or_else(|| anyhow::anyhow!("no H.264 video in visionOS player response"))
+    if let Some(mut stream) = pick_video(formats, max_height, allow_60fps) {
+        if let VideoSource::Mp4 { hls_master_url: slot, .. } = &mut stream.source {
+            *slot = hls_master_url;
+        }
+        return Ok(stream);
+    }
+
+    if let Some(master) = &hls_master_url {
+        let stream = hls_video_from_master(http, master, max_height, allow_60fps).await?;
+        if let VideoSource::Hls { ref segments, fps } = stream.source {
+            log::info!("visionOS: {video_id} HLS video {}x{}@{fps:.0}fps ({} segments)", stream.width, stream.height, segments.len());
+        }
+        return Ok(stream);
+    }
+
+    Err(anyhow::anyhow!("no H.264 video in visionOS player response"))
 }
 
 /// A client the player is asked as, with the profile yt-dlp uses for it
@@ -351,11 +495,16 @@ mod tests {
 
     #[test]
     fn video_is_the_tallest_h264_within_the_limit() {
+        let mp4_url = |v: Option<VideoStream>| match v?.source {
+            VideoSource::Mp4 { url, .. } => Some(url),
+            VideoSource::Hls { .. } => None,
+        };
         let format = |itag: u64, mime: &str, height: u64| json!({"itag": itag, "mimeType": mime, "height": height, "width": height * 16 / 9, "url": format!("u{itag}"), "initRange": {"start": "0", "end": "740"}, "indexRange": {"start": "741", "end": "2000"}});
         let formats = [format(137, "video/mp4; codecs=\"avc1.640028\"", 1080), format(136, "video/mp4; codecs=\"avc1.4D401F\"", 720), format(135, "video/mp4; codecs=\"avc1.4D401E\"", 480), format(247, "video/webm; codecs=\"vp9\"", 720), format(398, "video/mp4; codecs=\"av01.0.05M.08\"", 720)];
         let v = pick_video(&formats, 720, false).unwrap();
-        assert_eq!((v.url.as_str(), v.height, v.init_end, v.index), ("u136", 720, 740, (741, 2000)));
-        assert_eq!(pick_video(&formats, 480, false).unwrap().url, "u135");
+        let VideoSource::Mp4 { url, init_end, index, .. } = &v.source else { panic!("expected Mp4") };
+        assert_eq!((url.as_str(), v.height, *init_end, *index), ("u136", 720, 740, (741, 2000)));
+        assert_eq!(mp4_url(pick_video(&formats, 480, false)).as_deref(), Some("u135"));
         assert_eq!(pick_video(&formats, 100, false), None);
         assert_eq!(pick_video(&formats[3..], 1080, true), None);
         // PiP mode (allow_60fps = false) prefers 30 fps; Full Window (allow_60fps = true) prefers 60 fps.
@@ -364,10 +513,26 @@ mod tests {
             f["fps"] = json!(fps);
             f
         };
-        assert_eq!(pick_video(&[at(298, 60), at(136, 30)], 720, false).unwrap().url, "u136");
-        assert_eq!(pick_video(&[at(136, 30), at(298, 60)], 720, false).unwrap().url, "u136");
-        assert_eq!(pick_video(&[at(136, 30), at(298, 60)], 720, true).unwrap().url, "u298");
-        assert_eq!(pick_video(&[at(298, 60), at(136, 30)], 720, true).unwrap().url, "u298");
+        assert_eq!(mp4_url(pick_video(&[at(298, 60), at(136, 30)], 720, false)).as_deref(), Some("u136"));
+        assert_eq!(mp4_url(pick_video(&[at(136, 30), at(298, 60)], 720, false)).as_deref(), Some("u136"));
+        assert_eq!(mp4_url(pick_video(&[at(136, 30), at(298, 60)], 720, true)).as_deref(), Some("u298"));
+        assert_eq!(mp4_url(pick_video(&[at(298, 60), at(136, 30)], 720, true)).as_deref(), Some("u298"));
+    }
+
+    #[test]
+    fn vod_hls_video_playlist_parses_ts_and_rejects_fmp4_or_encrypted() {
+        let base = reqwest::Url::parse("https://manifest.googlevideo.com/vod/index.m3u8").unwrap();
+        let media = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:5.0,\nseg0.ts\n#EXTINF:5.5,\nhttps://cdn/seg1.ts\n#EXT-X-ENDLIST\n";
+        let segs = parse_vod_hls_video_playlist(media, &base).unwrap();
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0], (0.0, 5.0, "https://manifest.googlevideo.com/vod/seg0.ts".to_owned()));
+        assert_eq!(segs[1], (5.0, 5.5, "https://cdn/seg1.ts".to_owned()));
+
+        let fmp4 = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:5.0,\nseg0.m4s\n";
+        assert!(parse_vod_hls_video_playlist(fmp4, &base).is_err());
+
+        let encrypted = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:5.0,\nseg0.ts\n";
+        assert!(parse_vod_hls_video_playlist(encrypted, &base).is_err());
     }
 
     #[test]
