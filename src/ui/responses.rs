@@ -301,12 +301,11 @@ impl App {
                 self.mood = Some(m);
             }
             Resp::VideoStream { video_id, max_height, allow_60fps, stream } => {
-                // Not one asked for before the quality or PiP/Full Window mode changed.
-                let (eff_h, eff_60) = self.effective_video_spec();
-                if let Some((id, player)) = &mut self.video
+                // Match against the exact spec we requested so a PiP <-> Full Window toggle
+                // mid-flight doesn't silently drop a valid stream response.
+                if self.video_spec.as_ref() == Some(&(video_id.clone(), max_height, allow_60fps))
+                    && let Some((id, player)) = &mut self.video
                     && *id == video_id
-                    && max_height == eff_h
-                    && allow_60fps == eff_60
                 {
                     let none = stream.is_none();
                     *player = stream.map(|s| crate::video::Player::start(s, self.backend.http(), self.audio.status.clone(), self.backend.visionos_hls_marker()));

@@ -519,8 +519,20 @@ fn parse_chat_message(m: &Value, is_paid: bool) -> Option<YtChatMessage> {
         for r in runs {
             if let Some(t) = r["text"].as_str() {
                 text.push_str(t);
-            } else if let Some(sc) = r["emoji"]["shortcuts"][0].as_str() {
-                text.push_str(sc);
+            } else if let Some(emoji) = r.get("emoji") {
+                let is_custom = emoji["isCustomEmoji"].as_bool().unwrap_or(false);
+                if !is_custom
+                    && let Some(id) = emoji["emojiId"].as_str()
+                    && !id.is_empty()
+                {
+                    text.push_str(id);
+                } else if let Some(sc) = emoji["shortcuts"][0].as_str() {
+                    if !text.is_empty() && !text.ends_with(' ') {
+                        text.push(' ');
+                    }
+                    text.push_str(sc);
+                    text.push(' ');
+                }
             }
         }
     }
@@ -2383,7 +2395,11 @@ mod tests {
                                         "id": "m1",
                                         "authorName": { "simpleText": "Streamer" },
                                         "authorBadges": [{ "liveChatAuthorBadgeRenderer": { "icon": { "iconType": "OWNER" } } }],
-                                        "message": { "runs": [{ "text": "Welcome " }, { "emoji": { "shortcuts": [":wave:"] } }] },
+                                        "message": { "runs": [
+                                            { "text": "Welcome " },
+                                            { "emoji": { "emojiId": "🔥", "shortcuts": [":fire:"] } },
+                                            { "emoji": { "isCustomEmoji": true, "shortcuts": [":wave:"] } }
+                                        ] },
                                         "authorPhoto": { "thumbnails": [{ "url": "//yt3.ggpht.com/own.jpg" }] }
                                     }
                                 }
@@ -2399,7 +2415,7 @@ mod tests {
         let chat = parse_live_chat(&sample);
         assert_eq!(chat.messages.len(), 1);
         assert!(chat.messages[0].is_owner);
-        assert_eq!(chat.messages[0].text, "Welcome :wave:");
+        assert_eq!(chat.messages[0].text, "Welcome 🔥 :wave:");
         assert_eq!(chat.messages[0].avatar.as_deref(), Some("https://yt3.ggpht.com/own.jpg"));
         assert_eq!(chat.continuation.as_deref(), Some("chat_tok_2"));
         assert_eq!(chat.timeout_ms, 3500);

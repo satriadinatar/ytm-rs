@@ -1967,6 +1967,10 @@ impl App {
             self.settings_open = false;
         } else if self.search_all_shown().is_some() {
             self.show_search_all(None);
+        } else if self.page == Page::YouTube && self.yt.watching.is_some() {
+            self.yt.watching = None;
+        } else if self.page == Page::YouTube && self.yt.leave_subview() {
+            // Returned from a YouTube channel or playlist view back to tabs.
         } else if let Some(p) = self.back.pop() {
             self.forward.push(std::mem::replace(&mut self.page, p));
             self.page_loaded();
@@ -3174,14 +3178,20 @@ impl eframe::App for App {
             }
         } else if self.youtube_miniplayer_active() {
             youtube::floating_miniplayer(self, &ctx, screen, under_bar, now);
-        } else if !self.youtube_watch_open() && (self.cover_clip.is_some() || self.video.is_some()) {
-            // Neither Now playing, the YouTube watch page, nor the floating miniplayer is showing video.
-            self.drop_cover_clip(now);
-            self.video = None;
-            self.video_spec = None;
-            self.video_frame = None;
-            self.glow = None;
-            self.restore_art();
+        } else {
+            let watch_active = self.page == Page::YouTube
+                && self.yt.watching.is_some()
+                && self.current_id().is_some_and(|id| self.yt.watching.as_deref() == Some(id));
+            if !self.mini.busy() && !watch_active && (self.cover_clip.is_some() || self.video.is_some()) {
+                // Neither Now playing, Mini PiP, the YouTube watch page (even behind Settings),
+                // nor the floating miniplayer is showing video.
+                self.drop_cover_clip(now);
+                self.video = None;
+                self.video_spec = None;
+                self.video_frame = None;
+                self.glow = None;
+                self.restore_art();
+            }
         }
         theme::set_mode(&ctx, bar_light);
         self.draw_dialog(&ctx);

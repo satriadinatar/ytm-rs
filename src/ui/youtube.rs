@@ -20,7 +20,6 @@ use crate::youtube::{
     parse_chapters, parse_playlist_id, parse_video_id, split_timestamps,
 };
 
-use super::pages::page_title;
 use super::widgets::{self, icon_at, named, paint_cover, paint_cover_wide, paint_yt_thumb, text_at};
 use super::{Action, App, fmt_time};
 
@@ -240,6 +239,15 @@ impl State {
             FeedKind::History => &mut self.history,
             FeedKind::WatchLater => &mut self.watch_later,
             FeedKind::Liked => &mut self.liked,
+        }
+    }
+
+    pub(super) fn leave_subview(&mut self) -> bool {
+        if self.view != BrowseView::Tabs {
+            self.view = BrowseView::Tabs;
+            true
+        } else {
+            false
         }
     }
 
@@ -784,6 +792,52 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     }
 }
 
+/// Clickable YouTube logo (red rounded play icon + "YouTube" wordmark) for the top bar.
+/// Clicking returns to YouTube Home (shrinking any open Watch page to the floating miniplayer).
+pub(super) fn top_bar_logo(app: &mut App, ui: &mut Ui) {
+    let g = widgets::galley(ui, "YouTube", theme::bold(16.5), theme::text(), 100.0);
+    let icon_w = 28.0;
+    let icon_h = 20.0;
+    let total_w = icon_w + 7.0 + g.size().x + 6.0;
+    let row_h = app.look().app.search_look.height.max(30.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(total_w, row_h), Sense::click());
+    let resp = named(resp, crate::tr!("nav-youtube")).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let play_box = Rect::from_center_size(pos2(rect.left() + icon_w / 2.0 + 2.0, rect.center().y), vec2(icon_w, icon_h));
+    ui.painter().rect_filled(play_box, 5.5, Color32::from_rgb(0xFF, 0x00, 0x33));
+    let c = play_box.center();
+    let tri = vec![
+        pos2(c.x - 3.5, c.y - 4.5),
+        pos2(c.x - 3.5, c.y + 4.5),
+        pos2(c.x + 5.0, c.y),
+    ];
+    ui.painter().add(egui::Shape::convex_polygon(tri, Color32::WHITE, egui::Stroke::NONE));
+    ui.painter().galley(pos2(play_box.right() + 7.0, rect.center().y - g.size().y / 2.0), g, theme::text());
+    if resp.clicked() {
+        app.yt.watching = None;
+        app.yt.view = BrowseView::Tabs;
+        app.yt.tab = Tab::Home;
+    }
+}
+
+pub(super) fn submit_top_search(app: &mut App, pip: bool) {
+    if app.yt.query.trim().is_empty() {
+        return;
+    }
+    app.yt.watching = None;
+    submit_input(app, pip);
+}
+
+pub(super) fn clear_search(app: &mut App) {
+    app.yt.query.clear();
+    app.yt.search_results = Arc::default();
+    app.yt.search_channels = Arc::default();
+    app.yt.search_playlists = Arc::default();
+    app.yt.search_continuation = None;
+    app.yt.searched = None;
+    app.yt.search_loading = false;
+    app.yt.search_error = false;
+}
+
 // ------------------------------------------------------------------ Browse Page
 
 fn browse_page(app: &mut App, ui: &mut Ui) {
@@ -802,26 +856,7 @@ fn browse_page(app: &mut App, ui: &mut Ui) {
         }
     }
 
-    // Header: YouTube title + refresh + quality selector (up to 1080p60 in full window, 720p30 cap in PiP).
-    ui.horizontal(|ui| {
-        page_title(ui, crate::tr!("nav-youtube"));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(kind) = auto_kind {
-                if widgets::icon_button(ui, icon::HISTORY, 16.0, crate::tr!("nav-refresh"), false).clicked() {
-                    request_feed(app, kind, None, false);
-                }
-                ui.add_space(6.0);
-            }
-            for &h in [1080u32, 720, 480, 360].iter() {
-                let active = app.video_quality == h;
-                if chip_btn(ui, &format!("{h}p"), active, None).on_hover_text(crate::tr!("yt-pip-cap-hint")).clicked() {
-                    super::nowplaying::set_video_quality(app, h);
-                }
-            }
-        });
-    });
-
-    // Sub-tabs: Home | Subscriptions | History | Watch Later | Liked | Search.
+    // Compact tabs + refresh + quality header (YouTube logo & search now live in the top bar).
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         for (tab, label) in [
@@ -837,12 +872,22 @@ fn browse_page(app: &mut App, ui: &mut Ui) {
                 app.yt.view = BrowseView::Tabs;
             }
         }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(kind) = auto_kind {
+                if widgets::icon_button(ui, icon::HISTORY, 16.0, crate::tr!("nav-refresh"), false).clicked() {
+                    request_feed(app, kind, None, false);
+                }
+                ui.add_space(6.0);
+            }
+            for &h in [1080u32, 720, 480, 360].iter() {
+                let active = app.video_quality == h;
+                if chip_btn(ui, &format!("{h}p"), active, None).on_hover_text(crate::tr!("yt-pip-cap-hint")).clicked() {
+                    super::nowplaying::set_video_quality(app, h);
+                }
+            }
+        });
     });
-    ui.add_space(10.0);
-
-    // Search / paste URL bar.
-    search_bar(app, ui, avail);
-    ui.add_space(10.0);
+    ui.add_space(12.0);
 
     // Resume watching banner only if the user dismissed the floating bottom-right miniplayer.
     if !app.youtube_miniplayer_active()
@@ -863,71 +908,6 @@ fn browse_page(app: &mut App, ui: &mut Ui) {
             }
         }
         Tab::Search => search_view(app, ui, avail),
-    }
-}
-
-fn search_bar(app: &mut App, ui: &mut Ui, avail: f32) {
-    let mut submit = false;
-    let mut submit_pip = false;
-    let is_url = parse_video_id(&app.yt.query).is_some() || parse_playlist_id(&app.yt.query).is_some();
-    let is_video_url = parse_video_id(&app.yt.query).is_some();
-    ui.allocate_ui_with_layout(vec2(avail, 40.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if is_video_url {
-            if widgets::pill(ui, crate::tr!("yt-mini-pip"), Some(icon::PICTURE_IN_PICTURE), false).clicked() {
-                submit = true;
-                submit_pip = true;
-            }
-            ui.add_space(6.0);
-        }
-        let btn_label = if is_url { crate::tr!("ui-play") } else { crate::tr!("settings-search") };
-        let btn_icon = if is_url { icon::PLAY } else { icon::SEARCH };
-        if widgets::pill(ui, btn_label, Some(btn_icon), true).clicked() {
-            submit = true;
-        }
-        ui.add_space(8.0);
-
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().max(120.0), 40.0), Sense::hover());
-        ui.painter().rect_filled(rect, theme::corner(10.0), theme::glass(0.08));
-        ui.painter().rect_stroke(rect, theme::corner(10.0), egui::Stroke::new(1.0, theme::glass(0.14)), egui::StrokeKind::Inside);
-        icon_at(ui, pos2(rect.left() + 18.0, rect.center().y), icon::SEARCH, 15.0, theme::text_dim());
-
-        let has_text = !app.yt.query.is_empty();
-        let right_pad = if has_text { 34.0 } else { 12.0 };
-        let inner = Rect::from_min_max(pos2(rect.left() + 36.0, rect.top() + 3.0), pos2(rect.right() - right_pad, rect.bottom() - 3.0));
-        let edit = ui.put(
-            inner,
-            egui::TextEdit::singleline(&mut app.yt.query)
-                .id(egui::Id::unique("yt-page-search-input"))
-                .hint_text(RichText::new(crate::tr!("yt-search-hint")).color(theme::text_faint()))
-                .font(theme::regular(14.0))
-                .frame(egui::Frame::NONE)
-                .align(Align2::LEFT_CENTER)
-                .desired_width(inner.width()),
-        );
-        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            submit = true;
-            submit_pip = ui.input(|i| i.modifiers.shift);
-        }
-        if has_text {
-            let clear_r = Rect::from_min_max(pos2(rect.right() - 32.0, rect.top()), rect.max);
-            let cresp = named(ui.interact(clear_r, ui.scope_id().with("yt-clear"), Sense::click()), crate::tr!("nav-clear-search"))
-                .on_hover_text(crate::tr!("nav-clear-search"))
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            icon_at(ui, clear_r.center(), icon::X, 14.0, if cresp.hovered() { theme::text() } else { theme::text_dim() });
-            if cresp.clicked() {
-                app.yt.query.clear();
-                app.yt.search_results = Arc::default();
-                app.yt.search_channels = Arc::default();
-                app.yt.search_playlists = Arc::default();
-                app.yt.search_continuation = None;
-                app.yt.searched = None;
-                app.yt.search_loading = false;
-                app.yt.search_error = false;
-            }
-        }
-    });
-    if submit {
-        submit_input(app, submit_pip);
     }
 }
 
@@ -1434,48 +1414,7 @@ fn watch_page(app: &mut App, ui: &mut Ui, now: f64) {
     // Watch-page YouTube keyboard shortcuts when no text input has focus.
     handle_watch_shortcuts(app, ui, &track, is_live, now);
 
-    // Top bar (YouTube Web style): Back to Home + inline Search bar + Pop-out PiP.
-    ui.horizontal(|ui| {
-        if widgets::icon_button(ui, icon::CHEVRON_LEFT, 16.0, crate::tr!("yt-back-browse"), false).clicked() {
-            app.yt.watching = None;
-        }
-        ui.add_space(4.0);
-        let search_w = (avail - 160.0).clamp(160.0, 560.0);
-        let mut submit = false;
-        let (srect, _) = ui.allocate_exact_size(vec2(search_w, 34.0), Sense::hover());
-        ui.painter().rect_filled(srect, 17.0, theme::glass(0.08));
-        ui.painter().rect_stroke(srect, 17.0, egui::Stroke::new(1.0, theme::glass(0.14)), egui::StrokeKind::Inside);
-        icon_at(ui, pos2(srect.left() + 16.0, srect.center().y), icon::SEARCH, 14.0, theme::text_dim());
-        let inner = Rect::from_min_max(pos2(srect.left() + 34.0, srect.top() + 2.0), pos2(srect.right() - 12.0, srect.bottom() - 2.0));
-        let edit = ui.put(
-            inner,
-            egui::TextEdit::singleline(&mut app.yt.query)
-                .id(egui::Id::unique("yt-watch-search-input"))
-                .hint_text(RichText::new(crate::tr!("yt-search-hint")).color(theme::text_faint()))
-                .font(theme::regular(13.0))
-                .frame(egui::Frame::NONE)
-                .align(Align2::LEFT_CENTER)
-                .desired_width(inner.width()),
-        );
-        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !app.yt.query.trim().is_empty() {
-            submit = true;
-        }
-        if submit {
-            // Leave Watch page so the current video shrinks to the bottom-right miniplayer while searching.
-            app.yt.watching = None;
-            submit_input(app, false);
-        }
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if widgets::pill(ui, crate::tr!("yt-popout-pip"), Some(icon::PICTURE_IN_PICTURE), false)
-                .on_hover_text(crate::tr!("yt-pip-cap-hint"))
-                .clicked()
-            {
-                app.actions.push(Action::Mini(true));
-            }
-        });
-    });
-    ui.add_space(10.0);
+    ui.add_space(4.0);
 
     let two_col = avail >= 860.0 && !app.yt.theater;
     if two_col {
@@ -2215,11 +2154,14 @@ fn live_chat_panel(app: &mut App, ui: &mut Ui, video_id: &str, width: f32, now: 
             }
 
             let msgs = app.yt.chat_messages.clone();
+            let chat_inner_w = (width - 24.0).max(160.0);
+            let msg_max_w = (chat_inner_w - 36.0).max(80.0);
             egui::ScrollArea::vertical()
                 .id_salt(("yt-live-chat", video_id))
                 .max_height(360.0)
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
+                    ui.set_max_width(chat_inner_w);
                     for m in msgs.iter() {
                         ui.horizontal_top(|ui| {
                             let (av_r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
@@ -2237,6 +2179,8 @@ fn live_chat_panel(app: &mut App, ui: &mut Ui, video_id: &str, width: f32, now: 
                                 theme::text_dim()
                             };
                             let mut line = egui::text::LayoutJob::default();
+                            line.wrap.max_width = msg_max_w;
+                            line.wrap.break_anywhere = true;
                             line.append(&m.author, 0.0, egui::TextFormat { font_id: theme::semibold(12.0), color: name_color, ..Default::default() });
                             if let Some(paid) = &m.paid {
                                 line.append(&format!(" [{paid}]"), 0.0, egui::TextFormat { font_id: theme::semibold(11.5), color: Color32::from_rgb(0xFF, 0xC8, 0x3D), ..Default::default() });

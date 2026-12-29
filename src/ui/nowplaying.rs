@@ -2091,7 +2091,7 @@ fn paint_glow(app: &mut App, ui: &mut Ui, rect: Rect, clip: Rect) {
 }
 
 /// Soft YouTube Web-style ambient color aura painted behind the Watch page video stage
-/// using the already-sampled 10 Hz `app.glow` texture.
+/// using the already-sampled 10 Hz `app.glow` texture with feathered transparent outer edges.
 pub(super) fn paint_stage_ambient(app: &mut App, ui: &mut Ui, stage: Rect) {
     if !app.ambient_light || theme::light() {
         return;
@@ -2106,10 +2106,32 @@ pub(super) fn paint_stage_ambient(app: &mut App, ui: &mut Ui, stage: Rect) {
     let [w, h] = crate::video::GLOW_SIZE;
     let pixels = current.iter().map(|c| Color32::from_rgb(c[0] as u8, c[1] as u8, c[2] as u8)).collect();
     overwrite(tex, egui::ColorImage { size: [w, h], source_size: vec2(w as f32, h as f32), pixels });
-    let aura = stage.expand2(vec2(34.0, 28.0));
-    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    // Feathered 4-sided skirt: opaque-ish glow at the video perimeter fading linearly to
+    // fully transparent at the outer ring so there is never a hard rectangular box edge.
+    let inner = stage;
+    let outer = stage.expand2(vec2(56.0, 44.0));
+    let c_in = Color32::from_white_alpha(68);
+    let c_out = Color32::TRANSPARENT;
     let mut mesh = egui::Mesh::with_texture(tex.id());
-    mesh.add_rect_with_uv(aura, uv, Color32::from_white_alpha(58));
+    let v = |pos, uv, color| egui::epaint::Vertex { pos, uv, color };
+    // 0..4: inner corners (TL, TR, BR, BL); 4..8: outer corners (TL, TR, BR, BL).
+    mesh.vertices = vec![
+        v(inner.left_top(), pos2(0.0, 0.0), c_in),
+        v(inner.right_top(), pos2(1.0, 0.0), c_in),
+        v(inner.right_bottom(), pos2(1.0, 1.0), c_in),
+        v(inner.left_bottom(), pos2(0.0, 1.0), c_in),
+        v(outer.left_top(), pos2(0.0, 0.0), c_out),
+        v(outer.right_top(), pos2(1.0, 0.0), c_out),
+        v(outer.right_bottom(), pos2(1.0, 1.0), c_out),
+        v(outer.left_bottom(), pos2(0.0, 1.0), c_out),
+    ];
+    // Four edge skirts (top, right, bottom, left).
+    for i in 0..4u32 {
+        let j = (i + 1) % 4;
+        let oi = i + 4;
+        let oj = j + 4;
+        mesh.indices.extend_from_slice(&[i, j, oj, i, oj, oi]);
+    }
     ui.painter().add(egui::Shape::mesh(mesh));
 }
 
@@ -2231,29 +2253,25 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
     let (eff_h, allow_60fps) = app.effective_video_spec();
     let want_spec = (track.id.clone(), eff_h, allow_60fps);
     if app.is_live_playing(&track.id) {
-        if app.video_spec.as_ref() != Some(&want_spec) && app.video_spec.as_ref().is_some_and(|(id, _, _)| *id == track.id) {
-            // PiP <-> Full Window quality/fps transition on a live stream.
-            app.video_spec = Some(want_spec);
-            app.play_current();
-        } else if app.video.as_ref().is_none_or(|(id, p)| *id != track.id || p.is_none()) {
+        if app.video.as_ref().is_none_or(|(id, p)| *id != track.id || p.is_none()) {
             let player = app.backend.attach_live(&track.id);
             app.video = Some((track.id.clone(), player));
             app.video_spec = Some(want_spec);
         }
-    } else if app.video.as_ref().is_none_or(|(id, _)| *id != track.id) || app.video_spec.as_ref() != Some(&want_spec) {
-        let same_track = app.video.as_ref().is_some_and(|(id, _)| *id == track.id);
+    } else if app.video.as_ref().is_none_or(|(id, _)| *id != track.id) {
+        // Keep the existing stream across Mini PiP <-> Full Window transitions (switching
+        // `half_res` locally instead of killing the player and re-requesting from YouTube).
+        // Explicit quality changes go through `set_video_quality`.
         app.video = Some((track.id.clone(), None));
-        if !same_track {
-            app.video_frame = None;
-            app.video_content = None;
-            app.glow = None;
-        }
+        app.video_frame = None;
+        app.video_content = None;
+        app.glow = None;
         app.video_spec = Some(want_spec);
         app.backend.request(crate::backend::Req::VideoStream { video_id: track.id.clone(), max_height: eff_h, allow_60fps });
     }
     // On its way at another quality: the last picture stays up meanwhile.
     let Some(player) = app.video.as_ref()?.1.as_ref() else { return app.video_frame.clone() };
-    player.set_half_res(app.youtube_miniplayer_active());
+    player.set_half_res(app.youtube_miniplayer_active() || (app.mini.active() && super::mini::video_active()));
     if player.failed() {
         return None;
     }

@@ -1258,7 +1258,8 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
         if gap > 0.0 {
             ui.add_space(gap);
         }
-        let show_logo = logo_in_bar(tb, is_rail(app), ui.available_width());
+        let on_youtube = app.page == Page::YouTube;
+        let show_logo = !on_youtube && logo_in_bar(tb, is_rail(app), ui.available_width());
         let brand = |app: &mut App, ui: &mut Ui| {
             ui.add_space(6.0);
             let accent = app.accent_color();
@@ -1269,7 +1270,10 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
             }
             ui.add_space(10.0);
         };
-        if show_logo && !cfg!(target_os = "macos") {
+        if on_youtube && !cfg!(target_os = "macos") {
+            super::youtube::top_bar_logo(app, ui);
+            ui.add_space(6.0);
+        } else if show_logo && !cfg!(target_os = "macos") {
             brand(app, ui);
         }
         #[cfg(target_os = "macos")]
@@ -1284,7 +1288,10 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
         if refresh_button(ui).clicked() {
             app.refresh();
         }
-        if show_logo && cfg!(target_os = "macos") {
+        if on_youtube && cfg!(target_os = "macos") {
+            ui.add_space(6.0);
+            super::youtube::top_bar_logo(app, ui);
+        } else if show_logo && cfg!(target_os = "macos") {
             brand(app, ui);
         }
         ui.add_space(12.0);
@@ -1356,109 +1363,153 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
         }
         let search_icon = if sl.accent_icon { app.accent_color() } else { theme::text_dim() };
         icon_at(ui, pos2(rect.left() + 22.0, rect.center().y), icon::SEARCH, 17.0, search_icon);
-        let clearable = !app.search_text.is_empty();
-        let inner = Rect::from_min_max(pos2(rect.left() + 42.0, rect.top() + 4.0), pos2(rect.right() - if clearable { 78.0 } else { 46.0 }, rect.bottom() - 4.0));
-        // Up and Down walk the suggestions (past either end back to what was typed). Taken
-        // before the box sees them, where they'd move the caret. Only bare arrows (Shift
-        // selects text), and only suggestions for what's typed now, not ones still being replaced.
-        let fresh = app.suggestions.0 == app.search_text.trim();
-        let n = if fresh { app.suggestions.1.len() + app.suggestions.2.len() } else { 0 };
-        if app.search_focused && n > 0 && ui.input(|i| i.modifiers.is_none()) {
-            ui.input_mut(|i| {
-                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
-                    app.suggest_sel = match app.suggest_sel {
-                        None => Some(0),
-                        Some(s) if s + 1 < n => Some(s + 1),
-                        Some(_) => None,
-                    };
-                }
-                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
-                    app.suggest_sel = match app.suggest_sel {
-                        None => Some(n - 1),
-                        Some(0) => None,
-                        Some(s) => Some(s - 1),
-                    };
-                }
-            });
-        }
-        // A link pasted in takes the box, rather than join what's in it.
-        if app.search_focused && ui.input(|i| link::pasted(&i.events).is_some()) {
-            app.search_text.clear();
-        }
-        let hint = if app.show_podcasts { crate::tr!("nav-search-podcasts") } else { crate::tr!("nav-search-music") };
-        let edit = ui.put(
-            inner,
-            egui::TextEdit::singleline(&mut app.search_text)
-                .hint_text(egui::RichText::new(hint).color(theme::text_faint()))
-                .font(theme::regular(15.0))
-                .frame(egui::Frame::NONE)
-                .align(egui::Align2::LEFT_CENTER)
-                .desired_width(inner.width()),
-        ).accessible_name(hint);
-        app.search_rect = Some(rect);
-        if std::mem::take(&mut app.search_refocus) {
-            edit.request_focus();
-        }
-        app.search_focused = edit.has_focus();
-        if edit.gained_focus() && app.search_text.trim().is_empty() && app.logged_in {
-            app.suggest_due = Some(ui.input(|i| i.time));
-        }
-        // Recognize song, at the box's end: in the accent while it listens, and a click stops it.
-        let busy = app.recognize.busy();
-        let b = Rect::from_center_size(pos2(rect.right() - 25.0, rect.center().y), Vec2::splat(30.0));
-        let name = if busy { crate::tr!("recognize-cancel") } else { crate::tr!("recognize-overline") };
-        let resp = named(ui.interact(b, ui.scope_id().with("search-recognize"), Sense::click()), name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
-        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-        if h > 0.0 {
-            ui.painter().circle_filled(b.center(), 15.0, theme::glass(0.10 * h));
-        }
-        let fg = if busy { app.accent_color() } else { theme::lerp_color(theme::text_dim(), theme::text(), h) };
-        icon_at(ui, b.center(), icon::HEADPHONES, 16.0, fg);
-        if resp.clicked() {
-            super::recognize::toggle(app);
-        }
-        if clearable {
-            let x = Rect::from_center_size(pos2(rect.right() - 57.0, rect.center().y), Vec2::splat(30.0));
-            let resp = named(ui.interact(x, ui.scope_id().with("search-clear"), Sense::click()), crate::tr!("nav-clear-search")).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-            if h > 0.0 {
-                ui.painter().circle_filled(x.center(), 15.0, theme::glass(0.10 * h));
-            }
-            icon_at(ui, x.center(), icon::X, 16.0, theme::lerp_color(theme::text_dim(), theme::text(), h));
-            if resp.clicked() {
-                app.search_text.clear();
-                app.suggestions = Default::default();
-                app.suggest_sel = None;
-                app.suggest_due = Some(ui.input(|i| i.time));
+        if on_youtube {
+            let clearable = !app.yt.query.is_empty();
+            let inner = Rect::from_min_max(
+                pos2(rect.left() + 42.0, rect.top() + 4.0),
+                pos2(rect.right() - if clearable { 44.0 } else { 14.0 }, rect.bottom() - 4.0),
+            );
+            let hint = crate::tr!("yt-search-hint");
+            let edit = ui.put(
+                inner,
+                egui::TextEdit::singleline(&mut app.yt.query)
+                    .id(egui::Id::unique("yt-top-search-input"))
+                    .hint_text(egui::RichText::new(hint).color(theme::text_faint()))
+                    .font(theme::regular(15.0))
+                    .frame(egui::Frame::NONE)
+                    .align(egui::Align2::LEFT_CENTER)
+                    .desired_width(inner.width()),
+            ).accessible_name(hint);
+            app.search_rect = Some(rect);
+            if std::mem::take(&mut app.search_refocus) {
                 edit.request_focus();
             }
-        }
-        if field.clicked() || ui.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::F)) {
-            edit.request_focus();
-        }
-        if edit.changed() {
-            app.suggest_sel = None;
-            let now = ui.input(|i| i.time);
-            app.suggest_due = Some(now + 0.22);
-            if app.search_text.trim().is_empty() {
-                app.suggestions = Default::default();
+            app.search_focused = edit.has_focus();
+            if clearable {
+                let x = Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y), Vec2::splat(30.0));
+                let resp = named(ui.interact(x, ui.scope_id().with("yt-top-search-clear"), Sense::click()), crate::tr!("nav-clear-search")).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+                if h > 0.0 {
+                    ui.painter().circle_filled(x.center(), 15.0, theme::glass(0.10 * h));
+                }
+                icon_at(ui, x.center(), icon::X, 16.0, theme::lerp_color(theme::text_dim(), theme::text(), h));
+                if resp.clicked() {
+                    super::youtube::clear_search(app);
+                    edit.request_focus();
+                }
             }
-        }
-        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            let sel = app.suggest_sel.filter(|_| fresh);
-            let hit = sel.and_then(|s| s.checked_sub(app.suggestions.1.len())).and_then(|h| app.suggestions.2.get(h)).map(|c| c.target.clone());
-            let picked = sel.and_then(|s| app.suggestions.1.get(s)).map(|s| s.text.clone());
-            let q = picked.unwrap_or_else(|| app.search_text.trim().to_owned());
-            if let Some(target) = hit {
-                app.suggestions = Default::default();
-                app.actions.push(Action::Open(target));
-            } else if let Some(link) = link::parse(&q) {
-                // As it was with Enter, not since.
-                let shift = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if modifiers.shift)));
-                app.actions.push(Action::OpenLink(link, shift));
-            } else if !q.is_empty() {
-                app.suggestions = Default::default();
-                app.actions.push(Action::Go(Page::Search(q)));
+            if field.clicked() || ui.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::F)) {
+                edit.request_focus();
+            }
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let shift = ui.input(|i| i.modifiers.shift);
+                super::youtube::submit_top_search(app, shift);
+            }
+        } else {
+            let clearable = !app.search_text.is_empty();
+            let inner = Rect::from_min_max(pos2(rect.left() + 42.0, rect.top() + 4.0), pos2(rect.right() - if clearable { 78.0 } else { 46.0 }, rect.bottom() - 4.0));
+            // Up and Down walk the suggestions (past either end back to what was typed). Taken
+            // before the box sees them, where they'd move the caret. Only bare arrows (Shift
+            // selects text), and only suggestions for what's typed now, not ones still being replaced.
+            let fresh = app.suggestions.0 == app.search_text.trim();
+            let n = if fresh { app.suggestions.1.len() + app.suggestions.2.len() } else { 0 };
+            if app.search_focused && n > 0 && ui.input(|i| i.modifiers.is_none()) {
+                ui.input_mut(|i| {
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                        app.suggest_sel = match app.suggest_sel {
+                            None => Some(0),
+                            Some(s) if s + 1 < n => Some(s + 1),
+                            Some(_) => None,
+                        };
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                        app.suggest_sel = match app.suggest_sel {
+                            None => Some(n - 1),
+                            Some(0) => None,
+                            Some(s) => Some(s - 1),
+                        };
+                    }
+                });
+            }
+            // A link pasted in takes the box, rather than join what's in it.
+            if app.search_focused && ui.input(|i| link::pasted(&i.events).is_some()) {
+                app.search_text.clear();
+            }
+            let hint = if app.show_podcasts { crate::tr!("nav-search-podcasts") } else { crate::tr!("nav-search-music") };
+            let edit = ui.put(
+                inner,
+                egui::TextEdit::singleline(&mut app.search_text)
+                    .hint_text(egui::RichText::new(hint).color(theme::text_faint()))
+                    .font(theme::regular(15.0))
+                    .frame(egui::Frame::NONE)
+                    .align(egui::Align2::LEFT_CENTER)
+                    .desired_width(inner.width()),
+            ).accessible_name(hint);
+            app.search_rect = Some(rect);
+            if std::mem::take(&mut app.search_refocus) {
+                edit.request_focus();
+            }
+            app.search_focused = edit.has_focus();
+            if edit.gained_focus() && app.search_text.trim().is_empty() && app.logged_in {
+                app.suggest_due = Some(ui.input(|i| i.time));
+            }
+            // Recognize song, at the box's end: in the accent while it listens, and a click stops it.
+            let busy = app.recognize.busy();
+            let b = Rect::from_center_size(pos2(rect.right() - 25.0, rect.center().y), Vec2::splat(30.0));
+            let name = if busy { crate::tr!("recognize-cancel") } else { crate::tr!("recognize-overline") };
+            let resp = named(ui.interact(b, ui.scope_id().with("search-recognize"), Sense::click()), name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+            if h > 0.0 {
+                ui.painter().circle_filled(b.center(), 15.0, theme::glass(0.10 * h));
+            }
+            let fg = if busy { app.accent_color() } else { theme::lerp_color(theme::text_dim(), theme::text(), h) };
+            icon_at(ui, b.center(), icon::HEADPHONES, 16.0, fg);
+            if resp.clicked() {
+                super::recognize::toggle(app);
+            }
+            if clearable {
+                let x = Rect::from_center_size(pos2(rect.right() - 57.0, rect.center().y), Vec2::splat(30.0));
+                let resp = named(ui.interact(x, ui.scope_id().with("search-clear"), Sense::click()), crate::tr!("nav-clear-search")).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+                if h > 0.0 {
+                    ui.painter().circle_filled(x.center(), 15.0, theme::glass(0.10 * h));
+                }
+                icon_at(ui, x.center(), icon::X, 16.0, theme::lerp_color(theme::text_dim(), theme::text(), h));
+                if resp.clicked() {
+                    app.search_text.clear();
+                    app.suggestions = Default::default();
+                    app.suggest_sel = None;
+                    app.suggest_due = Some(ui.input(|i| i.time));
+                    edit.request_focus();
+                }
+            }
+            if field.clicked() || ui.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::F)) {
+                edit.request_focus();
+            }
+            if edit.changed() {
+                app.suggest_sel = None;
+                let now = ui.input(|i| i.time);
+                app.suggest_due = Some(now + 0.22);
+                if app.search_text.trim().is_empty() {
+                    app.suggestions = Default::default();
+                }
+            }
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let sel = app.suggest_sel.filter(|_| fresh);
+                let hit = sel.and_then(|s| s.checked_sub(app.suggestions.1.len())).and_then(|h| app.suggestions.2.get(h)).map(|c| c.target.clone());
+                let picked = sel.and_then(|s| app.suggestions.1.get(s)).map(|s| s.text.clone());
+                let q = picked.unwrap_or_else(|| app.search_text.trim().to_owned());
+                if let Some(target) = hit {
+                    app.suggestions = Default::default();
+                    app.actions.push(Action::Open(target));
+                } else if let Some(link) = link::parse(&q) {
+                    // As it was with Enter, not since.
+                    let shift = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if modifiers.shift)));
+                    app.actions.push(Action::OpenLink(link, shift));
+                } else if !q.is_empty() {
+                    app.suggestions = Default::default();
+                    app.actions.push(Action::Go(Page::Search(q)));
+                }
             }
         }
 
@@ -1663,7 +1714,8 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
 
 /// Whether the dropdown has anything to show.
 fn suggesting_any(app: &App) -> bool {
-    !app.suggestions.1.is_empty() || !app.suggestions.2.is_empty() || link::parse(&app.search_text).is_some()
+    app.page != Page::YouTube
+        && (!app.suggestions.1.is_empty() || !app.suggestions.2.is_empty() || link::parse(&app.search_text).is_some())
 }
 
 /// In place of suggestions, what Enter does with a link in the search box.
