@@ -1445,6 +1445,29 @@ pub struct Backend {
     new_playlists: Arc<NewPlaylists>,
 }
 
+/// TTL for persisting the visionOS HLS fallback across restarts once YouTube refuses
+/// progressive visionOS file URLs past 1 MiB (HTTP 403) on the current network.
+const VISIONOS_HLS_TTL_SECS: u64 = 24 * 60 * 60;
+const VISIONOS_HLS_FILE: &str = "visionos_hls_until";
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn load_visionos_hls(dir: &std::path::Path) -> bool {
+    std::fs::read_to_string(dir.join(VISIONOS_HLS_FILE))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .is_some_and(|until| unix_now_secs() < until)
+}
+
+fn save_visionos_hls(dir: &std::path::Path) {
+    let until = unix_now_secs().saturating_add(VISIONOS_HLS_TTL_SECS);
+    let _ = std::fs::write(dir.join(VISIONOS_HLS_FILE), until.to_string());
+}
+
 impl Backend {
     pub fn new(
         storage: PathBuf,
@@ -1470,7 +1493,11 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), live_hub: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default() };
+        let cached_hls = load_visionos_hls(&data_dir);
+        if cached_hls {
+            log::info!("visionOS HLS mode active from cache (skipping 403-gated file streams)");
+        }
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), live_hub: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Arc::new(std::sync::atomic::AtomicBool::new(cached_hls)), refusals: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -1581,10 +1608,17 @@ impl Backend {
         crate::proxy::http()
     }
 
-    /// Session flag set once YouTube refuses visionOS file URLs past 1 MiB (403); shared
-    /// with `video::Player` so video can switch future plays to HLS too.
-    pub fn visionos_hls_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
-        self.visionos_hls.clone()
+    /// Callback passed to `video::Player` so a video-only HTTP 403 flips `visionos_hls`
+    /// and immediately persists the 24-hour HLS cache for future sessions.
+    pub fn visionos_hls_marker(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let flag = self.visionos_hls.clone();
+        let dir = self.data_dir.clone();
+        Arc::new(move || {
+            if !flag.swap(true, Ordering::Relaxed) {
+                save_visionos_hls(&dir);
+                log::warn!("visionOS video MP4 streams are refused here (403); using HLS video from now on");
+            }
+        })
     }
 
     /// Attach a `video::Player` to the currently running live stream for `video_id`, if any.
@@ -3680,6 +3714,7 @@ impl Backend {
             // here, past the first MiB. Its HLS segments play without one; the song
             // reopens where it stopped, and the rest of the session goes that way.
             if source == Source::VisionOs && buffer.refused() && !this.visionos_hls.swap(true, Ordering::Relaxed) {
+                save_visionos_hls(&this.data_dir);
                 log::warn!("visionOS file streams are refused here past 1 MiB; playing HLS from now on");
             }
         });
@@ -3710,11 +3745,12 @@ impl Backend {
     /// Should `source`'s stream be refused for good (HTTP 403s past its URL refreshes), the
     /// song is opened from the next source in line for a while, not this one again.
     fn note_refusal(&self, shared: &Shared, source: Source, video_id: &str) {
-        let (refusals, hls, id) = (self.refusals.clone(), self.visionos_hls.clone(), video_id.to_owned());
+        let (refusals, hls, data_dir, id) = (self.refusals.clone(), self.visionos_hls.clone(), self.data_dir.clone(), video_id.to_owned());
         shared.on_refused(move || {
             log::warn!("{id}: {source:?} refused its stream; trying the next source from now on");
             // visionOS's HLS, next in line, goes before its file once the song reopens.
             if source == Source::VisionOs && !hls.swap(true, Ordering::Relaxed) {
+                save_visionos_hls(&data_dir);
                 log::warn!("visionOS file streams are refused here past 1 MiB; playing HLS from now on");
             }
             refusals.add(&id, source, std::time::Instant::now());
@@ -7309,5 +7345,19 @@ mod own_source_tests {
         remover.await.unwrap();
         assert_eq!(second.searches(), 0, "asked after it was removed");
         assert!(got.is_some_and(|(source, _)| source == "My server"));
+    }
+
+    #[test]
+    fn visionos_hls_cache_persists_within_ttl_and_expires() {
+        let dir = std::env::temp_dir().join(format!("ytm-rs-hls-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!super::load_visionos_hls(&dir));
+        super::save_visionos_hls(&dir);
+        assert!(super::load_visionos_hls(&dir));
+        // An expired timestamp in the past returns false.
+        std::fs::write(dir.join(super::VISIONOS_HLS_FILE), "1").unwrap();
+        assert!(!super::load_visionos_hls(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

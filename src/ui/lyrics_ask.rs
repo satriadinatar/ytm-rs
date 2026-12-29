@@ -89,6 +89,15 @@ pub enum Due {
 }
 
 impl LyricsAsk {
+    /// Cancel any pending or recent lyrics lookup (e.g. when playing a standalone YouTube
+    /// video where lyrics are skipped), so stale requests don't fire and switching back to
+    /// the previous song fetches its lyrics cleanly.
+    pub fn clear(&mut self) {
+        self.pending = None;
+        self.asked = None;
+        self.moved = None;
+    }
+
     /// `track` is the one playing now. False when its lyrics are wanted already: waiting to
     /// be asked for, or asked for and held (`held`) or on their way. An empty answer is
     /// asked for again, once each time the song's wanted: the lookup may have failed.

@@ -53,7 +53,11 @@ impl App {
                         // Standalone YouTube autoplay: advance to the top unplayed recommendation.
                         let cur_id = self.current_id().map(str::to_owned);
                         if let Some(next_vid) = self.yt.next_autoplay_video(cur_id.as_deref()) {
-                            self.play_youtube(next_vid, false);
+                            if self.youtube_miniplayer_active() {
+                                self.play_youtube_in_place(next_vid, true);
+                            } else {
+                                self.play_youtube(next_vid, false);
+                            }
                         } else {
                             self.park_at_start();
                             self.ended = true;
@@ -305,7 +309,7 @@ impl App {
                     && allow_60fps == eff_60
                 {
                     let none = stream.is_none();
-                    *player = stream.map(|s| crate::video::Player::start(s, self.backend.http(), self.audio.status.clone(), self.backend.visionos_hls_flag()));
+                    *player = stream.map(|s| crate::video::Player::start(s, self.backend.http(), self.audio.status.clone(), self.backend.visionos_hls_marker()));
                     if none {
                         // Not the picture from before a change of quality, frozen.
                         self.video_frame = None;

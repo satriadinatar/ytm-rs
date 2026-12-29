@@ -488,6 +488,9 @@ struct Shared {
     taken: Condvar,
     stop: AtomicBool,
     failed: AtomicBool,
+    /// When true (e.g. compact in-window floating miniplayer), convert frames at half
+    /// resolution (2x2 box average) for ~4x lower YUV->RGB CPU and GPU upload bandwidth.
+    half_res: AtomicBool,
 }
 
 /// Without a word from the UI, a paused video's thread looks this often whether the clock
@@ -564,11 +567,24 @@ impl LiveSink {
     pub fn set_failed(&self) {
         self.shared.failed.store(true, Ordering::Relaxed);
     }
+
+    pub fn half_res(&self) -> bool {
+        self.shared.half_res.load(Ordering::Relaxed)
+    }
 }
 
-/// Convert a decoded H.264 frame to RGBA using standard BT.709 video colors.
-pub(crate) fn yuv_to_image(yuv: &openh264::decoder::DecodedYUV) -> egui::ColorImage {
-    to_image(yuv, Colors::default())
+/// Convert a decoded H.264 frame to RGBA using standard BT.709 video colors, optionally
+/// downscaled 2x when shown only in a compact miniplayer.
+pub(crate) fn yuv_to_image(yuv: &openh264::decoder::DecodedYUV, half_res: bool) -> egui::ColorImage {
+    frame_image(yuv, Colors::default(), half_res)
+}
+
+fn frame_image(yuv: &openh264::decoder::DecodedYUV, colors: Colors, half_res: bool) -> egui::ColorImage {
+    if half_res && yuv.dimensions().0 >= 640 && yuv.dimensions().1 >= 360 {
+        scaled_image(yuv, 2, colors)
+    } else {
+        to_image(yuv, colors)
+    }
 }
 
 /// Audio position that has actually left the speakers (decoded position minus local output
@@ -645,14 +661,19 @@ impl Player {
         let sink = LiveSink { shared: shared.clone() };
         (Self { shared, status, live_clock: Some(live_clock), height }, sink)
     }
-    pub fn start(stream: VideoStream, http: reqwest::Client, status: Arc<AudioStatus>, visionos_hls: Arc<AtomicBool>) -> Self {
+    pub fn start(
+        stream: VideoStream,
+        http: reqwest::Client,
+        status: Arc<AudioStatus>,
+        on_hls_fallback: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         let height = stream.height;
         let shared = Arc::new(Shared::default());
         let (s, clock) = (shared.clone(), status.clone());
         std::thread::Builder::new()
             .name("video".into())
             .spawn(move || {
-                if let Err(e) = run(&stream, &http, &clock, &s, &visionos_hls) {
+                if let Err(e) = run(&stream, &http, &clock, &s, &*on_hls_fallback) {
                     log::warn!("video: {e:#}");
                     s.failed.store(true, Ordering::Relaxed);
                 }
@@ -681,6 +702,12 @@ impl Player {
         // Taken or not: a frame drawn is also when a seek or a resume shows.
         self.shared.took();
         due
+    }
+
+    /// Hint whether the video is only displayed in a small miniplayer so the decoder can
+    /// convert/upload frames at half resolution (~4x lighter) without reloading the stream.
+    pub fn set_half_res(&self, on: bool) {
+        self.shared.half_res.store(on, Ordering::Relaxed);
     }
 
     /// It can't play: the picture stays.
@@ -724,13 +751,15 @@ impl Ord for Pts {
 
 /// The picture in `colors`. Not openh264's own `write_rgba8`, which takes every stream for
 /// full range and BT.601: on YouTube's that lifts black to grey.
-/// Processes 2x2 YUV420 blocks so chroma coefficients are computed once per 4 pixels.
+/// Processes 2x2 YUV420 blocks so chroma coefficients are computed once per 4 pixels,
+/// without zero-initializing the full output buffer first.
 fn to_image(yuv: &openh264::decoder::DecodedYUV, colors: Colors) -> egui::ColorImage {
     let (w, h) = yuv.dimensions();
     let (ys, us, vs) = yuv.strides();
     let (y, u, v) = (yuv.y(), yuv.u(), yuv.v());
     let m = colors.to_rgb();
-    let mut pixels = vec![egui::Color32::BLACK; w * h];
+    let mut pixels = Vec::with_capacity(w * h);
+    let mut row1_buf = Vec::with_capacity(w);
     let clamp = |x: i32| (x >> 16).clamp(0, 255) as u8;
     let pairs_x = w / 2;
     let pairs_y = h / 2;
@@ -741,8 +770,7 @@ fn to_image(yuv: &openh264::decoder::DecodedYUV, colors: Colors) -> egui::ColorI
         let yr1 = &y[row1 * ys..];
         let ur = &u[py * us..];
         let vr = &v[py * vs..];
-        let out0 = row0 * w;
-        let out1 = row1 * w;
+        row1_buf.clear();
         for px in 0..pairs_x {
             let uu = ur[px] as i32 - 128;
             let vv = vr[px] as i32 - 128;
@@ -757,42 +785,46 @@ fn to_image(yuv: &openh264::decoder::DecodedYUV, colors: Colors) -> egui::ColorI
             let l10 = (yr1[x0] as i32 - m.black) * m.y + 32768;
             let l11 = (yr1[x1] as i32 - m.black) * m.y + 32768;
 
-            pixels[out0 + x0] = egui::Color32::from_rgb(clamp(l00 + cr), clamp(l00 - cg), clamp(l00 + cb));
-            pixels[out0 + x1] = egui::Color32::from_rgb(clamp(l01 + cr), clamp(l01 - cg), clamp(l01 + cb));
-            pixels[out1 + x0] = egui::Color32::from_rgb(clamp(l10 + cr), clamp(l10 - cg), clamp(l10 + cb));
-            pixels[out1 + x1] = egui::Color32::from_rgb(clamp(l11 + cr), clamp(l11 - cg), clamp(l11 + cb));
+            pixels.push(egui::Color32::from_rgb(clamp(l00 + cr), clamp(l00 - cg), clamp(l00 + cb)));
+            pixels.push(egui::Color32::from_rgb(clamp(l01 + cr), clamp(l01 - cg), clamp(l01 + cb)));
+            row1_buf.push(egui::Color32::from_rgb(clamp(l10 + cr), clamp(l10 - cg), clamp(l10 + cb)));
+            row1_buf.push(egui::Color32::from_rgb(clamp(l11 + cr), clamp(l11 - cg), clamp(l11 + cb)));
         }
         if w % 2 == 1 {
             let x = w - 1;
             let c = x / 2;
-            pixels[out0 + x] = m.rgb(yr0[x] as i32, ur[c], vr[c]);
-            pixels[out1 + x] = m.rgb(yr1[x] as i32, ur[c], vr[c]);
+            pixels.push(m.rgb(yr0[x] as i32, ur[c], vr[c]));
+            row1_buf.push(m.rgb(yr1[x] as i32, ur[c], vr[c]));
         }
+        pixels.extend_from_slice(&row1_buf);
     }
     if h % 2 == 1 {
         let row = h - 1;
         let yr = &y[row * ys..];
         let ur = &u[(row / 2) * us..];
         let vr = &v[(row / 2) * vs..];
-        let out = row * w;
         for x in 0..w {
-            pixels[out + x] = m.rgb(yr[x] as i32, ur[x / 2], vr[x / 2]);
+            pixels.push(m.rgb(yr[x] as i32, ur[x / 2], vr[x / 2]));
         }
     }
     egui::ColorImage { size: [w, h], source_size: egui::vec2(w as f32, h as f32), pixels }
 }
 
-fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, shared: &Shared, visionos_hls: &AtomicBool) -> anyhow::Result<()> {
+fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, shared: &Shared, on_hls_fallback: &(dyn Fn() + Send + Sync)) -> anyhow::Result<()> {
     crate::boost_media_thread(false);
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    // 1 background I/O worker thread so pipelined `rt.spawn` HLS segment prefetches truly
+    // download in parallel while this thread decodes H.264 on the CPU.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("video-net")
+        .enable_all()
+        .build()?;
     match &stream.source {
         VideoSource::Mp4 { url, init_end, index, hls_master_url, max_height, allow_60fps } => {
             match run_mp4(&rt, stream.width, stream.height, url, *init_end, *index, http, status, shared) {
                 Ok(()) => Ok(()),
                 Err(e) if is_forbidden(&e) && !shared.stop.load(Ordering::Relaxed) => {
-                    if !visionos_hls.swap(true, Ordering::Relaxed) {
-                        log::warn!("visionOS video MP4 streams are refused here (403); using HLS video from now on");
-                    }
+                    on_hls_fallback();
                     let Some(master) = hls_master_url else { return Err(e) };
                     log::warn!("video: MP4 refused with 403; falling back to visionOS HLS video");
                     let hls = rt.block_on(crate::innertube::hls_video_from_master(http, master, *max_height, *allow_60fps))?;
@@ -889,7 +921,7 @@ fn run_mp4(
                 if pts < clock - LATE {
                     continue;
                 }
-                let frame = Frame { pts, image: to_image(&yuv, track.colors) };
+                let frame = Frame { pts, image: frame_image(&yuv, track.colors, shared.half_res.load(Ordering::Relaxed)) };
                 // Paused, or decoding ahead: wait with this frame for room.
                 loop {
                     if shared.stop.load(Ordering::Relaxed) {
@@ -927,22 +959,22 @@ fn hls_seek_target(segments: &[(f64, f64, String)], current: usize, clock: f64, 
     (clock < showing_from - SEEK_BACK || (at > current && current < segments.len())).then_some(at)
 }
 
-fn download_hls_segment(rt: &tokio::runtime::Runtime, http: &reqwest::Client, seg_url: &str) -> anyhow::Result<bytes::Bytes> {
-    let mut url = seg_url.to_owned();
+async fn fetch_hls_segment_async(http: reqwest::Client, seg_url: String) -> anyhow::Result<bytes::Bytes> {
+    let mut url = seg_url;
     let mut tries = 0u32;
     loop {
-        let got = rt.block_on(async {
-            anyhow::Ok(
-                http.get(&url)
-                    .header("User-Agent", crate::innertube::UA)
-                    .timeout(Duration::from_secs(20))
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .bytes()
-                    .await?,
-            )
-        });
+        let got: anyhow::Result<bytes::Bytes> = async {
+            Ok(http
+                .get(&url)
+                .header("User-Agent", crate::innertube::UA)
+                .timeout(Duration::from_secs(20))
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await?)
+        }
+        .await;
         match got {
             Ok(bytes) => return Ok(bytes),
             Err(e) => {
@@ -956,6 +988,16 @@ fn download_hls_segment(rt: &tokio::runtime::Runtime, http: &reqwest::Client, se
                     return Err(e);
                 }
             }
+        }
+    }
+}
+
+struct PrefetchGuard(Option<(usize, tokio::task::JoinHandle<anyhow::Result<bytes::Bytes>>)>);
+
+impl Drop for PrefetchGuard {
+    fn drop(&mut self) {
+        if let Some((_, h)) = self.0.take() {
+            h.abort();
         }
     }
 }
@@ -988,6 +1030,8 @@ fn run_hls(
     // Anchor `(base_pts_90k, base_time_secs)` so all MPEG-TS PES timestamps map cleanly to
     // the song's timeline (even when the stream starts at an arbitrary PTS like 10.0 s).
     let mut pts_anchor: Option<(u64, f64)> = None;
+    // Pipelined 1-segment-ahead download aborted automatically on drop / early return.
+    let mut prefetched = PrefetchGuard(None);
     let showing_from = |last_out: f64| shared.frames.lock().unwrap().front().map_or(last_out, |f| f.pts);
 
     'play: while !shared.stop.load(Ordering::Relaxed) {
@@ -999,6 +1043,13 @@ fn run_hls(
             decoder = new_hls_decoder()?;
             pending_pts.clear();
             shared.frames.lock().unwrap().clear();
+            if let Some((idx, h)) = prefetched.0.take() {
+                if idx == at {
+                    prefetched.0 = Some((idx, h));
+                } else {
+                    h.abort();
+                }
+            }
         }
         if next >= segments.len() {
             shared.nap(|_| true, LOOK_EVERY);
@@ -1008,11 +1059,25 @@ fn run_hls(
             shared.nap(|f| f.len() >= READY, LOOK_EVERY);
             continue;
         }
-        let (seg_start, _, ref seg_url) = segments[next];
+        let cur_idx = next;
+        let (seg_start, _, ref seg_url) = segments[cur_idx];
         next += 1;
-        let bytes = download_hls_segment(rt, http, seg_url)?;
+        let bytes = match prefetched.0.take() {
+            Some((idx, h)) if idx == cur_idx => rt.block_on(h).map_err(anyhow::Error::from).and_then(|r| r)?,
+            Some((_, h)) => {
+                h.abort();
+                rt.block_on(fetch_hls_segment_async(http.clone(), seg_url.clone()))?
+            }
+            None => rt.block_on(fetch_hls_segment_async(http.clone(), seg_url.clone()))?,
+        };
         if shared.stop.load(Ordering::Relaxed) {
             break;
+        }
+        // Start downloading the next segment on the background worker while OpenH264 decodes.
+        if next < segments.len() && prefetched.0.is_none() {
+            let next_url = segments[next].2.clone();
+            let h = rt.spawn(fetch_hls_segment_async(http.clone(), next_url));
+            prefetched.0 = Some((next, h));
         }
         let av = crate::hls::unpack_av_timed(&bytes)?;
         if av.video.is_empty() {
@@ -1059,7 +1124,7 @@ fn run_hls(
             if pts < clock - LATE {
                 continue;
             }
-            let frame = Frame { pts, image: to_image(&yuv, Colors::default()) };
+            let frame = Frame { pts, image: frame_image(&yuv, Colors::default(), shared.half_res.load(Ordering::Relaxed)) };
             loop {
                 if shared.stop.load(Ordering::Relaxed) {
                     break 'play;

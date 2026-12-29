@@ -639,6 +639,7 @@ enum Act {
     SignIn,
     Retry,
     FetchGif(String),
+    Seek(f32),
 }
 
 /// The panel: the count and Top / Newest, the comment box, then the comments.
@@ -745,6 +746,7 @@ fn render(app: &mut App, ui: &mut Ui, scroll: bool) {
             },
             Act::SignIn => app.start_sign_in(ui.ctx()),
             Act::FetchGif(url) => fetch_gif(app, url),
+            Act::Seek(secs) => app.actions.push(super::Action::Seek(secs)),
         }
     }
 }
@@ -765,6 +767,7 @@ struct RowState<'a> {
 /// The loaded list: header, comment box, comments and their open replies.
 fn list(app: &App, ui: &mut Ui, st: &mut State, acts: &mut Vec<Act>, scroll: bool) {
     let signed_in = app.logged_in;
+    let seekable = st.video.as_deref().is_none_or(|id| !app.is_live_playing(id));
     let look = app.look();
     let row = look.app.row_look.clone();
     let accent = app.accent_color();
@@ -806,11 +809,11 @@ fn list(app: &App, ui: &mut Ui, st: &mut State, acts: &mut Vec<Act>, scroll: boo
         for (i, n) in st.root.iter().enumerate() {
             match n {
                 Node::Comment(c, d) => {
-                    comment_row(ui, &mut state, c, &c.id, *d, i > 0, signed_in, &row, accent, acts);
+                    comment_row(ui, &mut state, c, &c.id, *d, i > 0, signed_in, seekable, &row, accent, acts);
                     if st.open.contains(&c.id) && let Some(replies) = st.threads.get(&c.id) {
                         for n in replies {
                             match n {
-                                Node::Comment(r, d) => comment_row(ui, &mut state, r, &c.id, *d, false, signed_in, &row, accent, acts),
+                                Node::Comment(r, d) => comment_row(ui, &mut state, r, &c.id, *d, false, signed_in, seekable, &row, accent, acts),
                                 Node::More { token, label, depth } => more_row(ui, &state, token, label, *depth, &row, acts),
                             }
                         }
@@ -904,7 +907,7 @@ fn composer(ui: &mut Ui, st: &mut State, signed_in: bool, photo: Option<&str>, r
 }
 
 #[allow(clippy::too_many_arguments)]
-fn comment_row(ui: &mut Ui, st: &mut RowState<'_>, c: &Comment, thread: &str, depth: u8, separator: bool, signed_in: bool, row: &crate::preset::RowLook, accent: Color32, acts: &mut Vec<Act>) {
+fn comment_row(ui: &mut Ui, st: &mut RowState<'_>, c: &Comment, thread: &str, depth: u8, separator: bool, signed_in: bool, seekable: bool, row: &crate::preset::RowLook, accent: Color32, acts: &mut Vec<Act>) {
     let w = ui.available_width();
     let top = ui.cursor().top();
     let pad = row.pad.max(8.0);
@@ -914,10 +917,31 @@ fn comment_row(ui: &mut Ui, st: &mut RowState<'_>, c: &Comment, thread: &str, de
     let avatar = Rect::from_min_size(pos2(left + pad, top + pad), vec2(size, size));
     let x = avatar.right() + 12.0;
     let tw = (ui.max_rect().right() - pad - x).max(60.0);
-    let fmt = |font| egui::TextFormat { font_id: font, color: theme::text(), line_height: Some(20.0), ..Default::default() };
+    let fmt = |font, color| egui::TextFormat { font_id: font, color, line_height: Some(20.0), ..Default::default() };
+    let ts_color = if theme::light() { Color32::from_rgb(0x06, 0x5F, 0xD4) } else { Color32::from_rgb(0x3E, 0xA6, 0xFF) };
     let mut job = egui::text::LayoutJob::default();
-    job.append(&c.text[..c.mention], 0.0, fmt(theme::semibold(14.0)));
-    job.append(&c.text[c.mention..], 0.0, fmt(theme::regular(14.0)));
+    let mention_text = &c.text[..c.mention];
+    job.append(mention_text, 0.0, fmt(theme::semibold(14.0), theme::text()));
+    let mut char_idx = mention_text.chars().count();
+    let mut ts_spans: Vec<(std::ops::Range<usize>, u32)> = Vec::new();
+    if seekable {
+        for part in crate::youtube::split_timestamps(&c.text[c.mention..]) {
+            match part {
+                crate::youtube::TextPart::Text(t) => {
+                    job.append(t, 0.0, fmt(theme::regular(14.0), theme::text()));
+                    char_idx += t.chars().count();
+                }
+                crate::youtube::TextPart::Timestamp(t, secs) => {
+                    let len = t.chars().count();
+                    job.append(t, 0.0, fmt(theme::semibold(14.0), ts_color));
+                    ts_spans.push((char_idx..char_idx + len, secs));
+                    char_idx += len;
+                }
+            }
+        }
+    } else {
+        job.append(&c.text[c.mention..], 0.0, fmt(theme::regular(14.0), theme::text()));
+    }
     job.wrap.max_width = tw;
     job.wrap.max_rows = 6;
     let body = ui.fonts_mut(|f| f.layout_job(job));
@@ -965,7 +989,32 @@ fn comment_row(ui: &mut Ui, st: &mut RowState<'_>, c: &Comment, thread: &str, de
     };
     text_at(ui, pos2(name_r.right() + 6.0, y + 1.0), &c.published, theme::regular(12.0), theme::text_dim(), tw * 0.3);
     if !c.text.is_empty() {
-        ui.painter().galley(pos2(x, y + 22.0), body.clone(), theme::text());
+        let body_pos = pos2(x, y + 22.0);
+        ui.painter().galley(body_pos, body.clone(), theme::text());
+        for (idx, (range, secs)) in ts_spans.iter().enumerate() {
+            let mut start_c = egui::text::CCursor::new(range.start);
+            start_c.prefer_next_row = true;
+            let start_r = body.pos_from_cursor(start_c);
+            let end_r = body.pos_from_cursor(egui::text::CCursor::new(range.end));
+            // Skip spans clipped past `max_rows` (where start and end collapse to the same point).
+            if (end_r.min.x - start_r.min.x).abs() < 2.0 && (end_r.min.y - start_r.min.y).abs() < 2.0 {
+                continue;
+            }
+            let ts_rect = if (start_r.min.y - end_r.min.y).abs() < 2.0 {
+                Rect::from_min_max(body_pos + start_r.min.to_vec2(), body_pos + end_r.max.to_vec2())
+            } else {
+                Rect::from_min_max(body_pos + start_r.min.to_vec2(), pos2(body_pos.x + body.size().x, body_pos.y + start_r.max.y))
+            };
+            let tresp = ui
+                .interact(ts_rect.expand2(vec2(1.0, 1.0)), ui.scope_id().with(("ts", &c.id, idx)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if tresp.hovered() {
+                ui.painter().hline(ts_rect.x_range(), ts_rect.bottom() - 1.0, egui::Stroke::new(1.0, ts_color));
+            }
+            if tresp.clicked() {
+                acts.push(Act::Seek(*secs as f32));
+            }
+        }
     }
     if let (Some(img), Some(sz)) = (&c.image, img_size) {
         let img_rect = Rect::from_min_size(pos2(x, y + 22.0 + body_h + img_gap), sz);

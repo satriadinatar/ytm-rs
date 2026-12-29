@@ -912,9 +912,18 @@ impl App {
     }
 
     /// Lyrics, SponsorBlock segments and the "Most replayed" graph for `playing`, which
-    /// timing is its own.
+    /// timing is its own. Skips lyrics lookups for standalone YouTube videos.
     pub(super) fn refresh_lyrics(&mut self, playing: Track) {
-        self.want_lyrics(playing);
+        if self.is_youtube_playing(&playing.id) {
+            self.lyrics_ask.clear();
+            self.lyrics = None;
+            self.lyrics_custom = false;
+            self.lyrics_extras = None;
+            self.extras_asked = None;
+            self.lyric_view.reset();
+        } else {
+            self.want_lyrics(playing);
+        }
         self.segments = None;
         self.request_segments();
         self.request_heatmap();
@@ -1013,6 +1022,16 @@ impl App {
     }
 
     pub(super) fn play_youtube_with_history(&mut self, video: crate::youtube::YtVideo, pip: bool, push_history: bool) {
+        self.play_youtube_inner(video, pip, push_history, false);
+    }
+
+    /// Play a YouTube video while keeping the user on their current page (and in the
+    /// floating bottom-right miniplayer if active), fetching metadata/captions in the background.
+    pub(super) fn play_youtube_in_place(&mut self, video: crate::youtube::YtVideo, push_history: bool) {
+        self.play_youtube_inner(video, false, push_history, true);
+    }
+
+    fn play_youtube_inner(&mut self, video: crate::youtube::YtVideo, pip: bool, push_history: bool, keep_view: bool) {
         self.drop_pending_play();
         self.queue_source = None;
         self.queue_list = None;
@@ -1022,14 +1041,18 @@ impl App {
         let track = video.to_track();
         self.queue.replace(vec![track], 0, None);
         self.choose_video(true);
-        self.np_open = false;
-        self.settings_open = false;
-        if self.page != super::Page::YouTube && !self.mini.active() {
-            let prev = std::mem::replace(&mut self.page, super::Page::YouTube);
-            self.back.push(prev);
-            self.forward.clear();
+        if keep_view {
+            self.yt.prepare_watch_metadata(&video.id, &self.backend);
+        } else {
+            self.np_open = false;
+            self.settings_open = false;
+            if self.page != super::Page::YouTube && !self.mini.active() {
+                let prev = std::mem::replace(&mut self.page, super::Page::YouTube);
+                self.back.push(prev);
+                self.forward.clear();
+            }
+            self.yt.open_watch(&video.id, &self.backend);
         }
-        self.yt.open_watch(&video.id, &self.backend);
         self.play_current();
         if pip && !self.mini.active() {
             self.actions.push(super::Action::Mini(true));
@@ -1427,7 +1450,11 @@ impl App {
         if self.current_id().is_some_and(|id| self.is_youtube_playing(id)) {
             let cur_id = self.current_id().map(str::to_owned);
             if let Some(next_vid) = self.yt.next_video(cur_id.as_deref()) {
-                self.play_youtube_with_history(next_vid, false, true);
+                if self.youtube_miniplayer_active() {
+                    self.play_youtube_in_place(next_vid, true);
+                } else {
+                    self.play_youtube_with_history(next_vid, false, true);
+                }
             }
             return;
         }
@@ -1478,7 +1505,11 @@ impl App {
                 return;
             }
             if let Some(prev_vid) = self.yt.take_prev_video() {
-                self.play_youtube_with_history(prev_vid, false, false);
+                if self.youtube_miniplayer_active() {
+                    self.play_youtube_in_place(prev_vid, false);
+                } else {
+                    self.play_youtube_with_history(prev_vid, false, false);
+                }
             }
             return;
         }

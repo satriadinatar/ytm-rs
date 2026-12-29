@@ -7,14 +7,17 @@
 //! 720p30. Designed to stay lightweight via viewport culling, sized thumbnails, and lazy
 //! loading.
 
+use std::sync::Arc;
+
 use egui::{Align2, Color32, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
 
 use crate::backend::{Backend, Req};
 use crate::model::Thumb;
 use crate::theme::{self, icon};
 use crate::youtube::{
-    FeedKind, Filter, SortBy, YtChannelCard, YtChannelPage, YtChip, YtFeed, YtPlaylistCard,
-    YtPlaylistPage, YtSearchResult, YtVideo, YtWatch, parse_playlist_id, parse_video_id,
+    FeedKind, Filter, SortBy, TextPart, YtChannelCard, YtChannelPage, YtChapter, YtChip, YtFeed,
+    YtPlaylistCard, YtPlaylistPage, YtSearchResult, YtVideo, YtWatch, active_chapter,
+    parse_chapters, parse_playlist_id, parse_video_id, split_timestamps,
 };
 
 use super::pages::page_title;
@@ -54,8 +57,8 @@ enum BrowseView {
 
 #[derive(Default)]
 struct FeedSlot {
-    videos: Vec<YtVideo>,
-    chips: Vec<YtChip>,
+    videos: Arc<Vec<YtVideo>>,
+    chips: Arc<Vec<YtChip>>,
     continuation: Option<String>,
     selected_chip: Option<String>,
     loading: bool,
@@ -68,7 +71,7 @@ struct FeedSlot {
 struct ChannelSlot {
     id: String,
     params: Option<String>,
-    page: Option<YtChannelPage>,
+    page: Option<Arc<YtChannelPage>>,
     loading: bool,
     loading_more: bool,
     error: bool,
@@ -77,7 +80,7 @@ struct ChannelSlot {
 #[derive(Default)]
 struct PlaylistSlot {
     id: String,
-    page: Option<YtPlaylistPage>,
+    page: Option<Arc<YtPlaylistPage>>,
     loading: bool,
     loading_more: bool,
     error: bool,
@@ -89,9 +92,9 @@ pub(super) struct State {
     pub query: String,
     pub filter: Filter,
     pub sort: SortBy,
-    pub search_results: Vec<YtVideo>,
-    search_channels: Vec<YtChannelCard>,
-    search_playlists: Vec<YtPlaylistCard>,
+    pub search_results: Arc<Vec<YtVideo>>,
+    search_channels: Arc<Vec<YtChannelCard>>,
+    search_playlists: Arc<Vec<YtPlaylistCard>>,
     search_continuation: Option<String>,
     pub search_loading: bool,
     search_loading_more: bool,
@@ -108,7 +111,9 @@ pub(super) struct State {
     playlist: PlaylistSlot,
     /// Video currently open in the YouTube Watch page (`None`: browsing feeds/search).
     pub watching: Option<String>,
-    pub watch_info: Option<YtWatch>,
+    pub watch_info: Option<Arc<YtWatch>>,
+    /// Chapters parsed once from `watch_info.description` when metadata arrives.
+    chapters: Arc<Vec<YtChapter>>,
     pub watch_loading: bool,
     related_loading_more: bool,
     pub desc_expanded: bool,
@@ -116,6 +121,10 @@ pub(super) struct State {
     pub autoplay: bool,
     /// Active drag fraction on the Watch seek bar (`None`: follow live playback position).
     scrub_frac: Option<f32>,
+    /// Active drag fraction on the Floating Miniplayer seek bar.
+    mini_scrub_frac: Option<f32>,
+    /// Transient center OSD feedback on the Watch player (`(label, shown_at_time)`).
+    osd: Option<(String, f64)>,
     /// Recently watched YouTube IDs so Autoplay avoids looping back to the previous video.
     recent_watched: Vec<String>,
     /// Currently playing standalone YouTube video (pushed to `watch_history` on advance).
@@ -124,6 +133,9 @@ pub(super) struct State {
     watch_history: Vec<YtVideo>,
     /// Pending playlist playback queue when user clicks Play All on a YouTube playlist or Mix.
     playlist_queue: Vec<YtVideo>,
+    playlist_queue_collapsed: bool,
+    /// Expandable Up Next drawer above the in-window bottom-right floating miniplayer.
+    miniplayer_queue_open: bool,
     /// Timestamp (egui time) when link-copied badge should clear.
     copied_until: f64,
     /// Subtitles / CC state for the active YouTube video.
@@ -139,7 +151,7 @@ pub(super) struct State {
     caption_cues_loading: bool,
     /// Live chat state for active YouTube live streams.
     chat_for: Option<String>,
-    chat_messages: Vec<crate::youtube::YtChatMessage>,
+    chat_messages: Arc<Vec<crate::youtube::YtChatMessage>>,
     chat_continuation: Option<String>,
     chat_in_flight: bool,
     chat_next_poll: f64,
@@ -156,9 +168,9 @@ impl Default for State {
             query: String::new(),
             filter: Filter::All,
             sort: SortBy::Relevance,
-            search_results: Vec::new(),
-            search_channels: Vec::new(),
-            search_playlists: Vec::new(),
+            search_results: Arc::default(),
+            search_channels: Arc::default(),
+            search_playlists: Arc::default(),
             search_continuation: None,
             search_loading: false,
             search_loading_more: false,
@@ -175,16 +187,21 @@ impl Default for State {
             playlist: PlaylistSlot::default(),
             watching: None,
             watch_info: None,
+            chapters: Arc::default(),
             watch_loading: false,
             related_loading_more: false,
             desc_expanded: false,
             theater: false,
             autoplay: true,
             scrub_frac: None,
+            mini_scrub_frac: None,
+            osd: None,
             recent_watched: Vec::new(),
             current_video: None,
             watch_history: Vec::new(),
             playlist_queue: Vec::new(),
+            playlist_queue_collapsed: false,
+            miniplayer_queue_open: false,
             copied_until: 0.0,
             captions_for: None,
             captions_loading: false,
@@ -195,7 +212,7 @@ impl Default for State {
             caption_cues: Vec::new(),
             caption_cues_loading: false,
             chat_for: None,
-            chat_messages: Vec::new(),
+            chat_messages: Arc::default(),
             chat_continuation: None,
             chat_in_flight: false,
             chat_next_poll: 0.0,
@@ -228,8 +245,15 @@ impl State {
 
     pub(super) fn open_watch(&mut self, video_id: &str, backend: &Backend) {
         self.watching = Some(video_id.to_owned());
+        self.prepare_watch_metadata(video_id, backend);
+    }
+
+    /// Fetch watch metadata, chapters, related list, live chat, and captions for `video_id`
+    /// without altering `self.watching` (used when advancing inside the floating miniplayer).
+    pub(super) fn prepare_watch_metadata(&mut self, video_id: &str, backend: &Backend) {
         self.miniplayer_dismissed = None;
         self.scrub_frac = None;
+        self.mini_scrub_frac = None;
         if !self.recent_watched.iter().any(|id| id == video_id) {
             self.recent_watched.push(video_id.to_owned());
             if self.recent_watched.len() > 24 {
@@ -238,11 +262,12 @@ impl State {
         }
         if self.watch_info.as_ref().is_none_or(|w| w.video_id != video_id) {
             self.watch_info = None;
+            self.chapters = Arc::default();
             self.watch_loading = true;
             self.related_loading_more = false;
             self.desc_expanded = false;
             self.chat_for = None;
-            self.chat_messages.clear();
+            Arc::make_mut(&mut self.chat_messages).clear();
             self.chat_continuation = None;
             self.chat_in_flight = false;
             self.chat_next_poll = 0.0;
@@ -474,10 +499,10 @@ impl State {
 
     pub(super) fn on_subscribed(&mut self, channel_id: &str, state: Option<bool>) {
         if let Some(w) = self.watch_info.as_mut().filter(|w| w.channel_id.as_deref() == Some(channel_id)) {
-            w.subscribed = state;
+            Arc::make_mut(w).subscribed = state;
         }
         if let Some(ch) = self.channel.page.as_mut().filter(|c| c.id == channel_id) {
-            ch.subscribed = state;
+            Arc::make_mut(ch).subscribed = state;
         }
     }
 
@@ -492,25 +517,28 @@ impl State {
             return;
         }
         if append {
+            let videos = Arc::make_mut(&mut self.search_results);
             for v in result.videos {
-                if !self.search_results.iter().any(|e| e.id == v.id) {
-                    self.search_results.push(v);
+                if !videos.iter().any(|e| e.id == v.id) {
+                    videos.push(v);
                 }
             }
+            let channels = Arc::make_mut(&mut self.search_channels);
             for c in result.channels {
-                if !self.search_channels.iter().any(|e| e.id == c.id) {
-                    self.search_channels.push(c);
+                if !channels.iter().any(|e| e.id == c.id) {
+                    channels.push(c);
                 }
             }
+            let playlists = Arc::make_mut(&mut self.search_playlists);
             for p in result.playlists {
-                if !self.search_playlists.iter().any(|e| e.id == p.id) {
-                    self.search_playlists.push(p);
+                if !playlists.iter().any(|e| e.id == p.id) {
+                    playlists.push(p);
                 }
             }
         } else {
-            self.search_results = result.videos;
-            self.search_channels = result.channels;
-            self.search_playlists = result.playlists;
+            self.search_results = Arc::new(result.videos);
+            self.search_channels = Arc::new(result.channels);
+            self.search_playlists = Arc::new(result.playlists);
         }
         self.search_continuation = result.continuation;
     }
@@ -526,15 +554,16 @@ impl State {
         slot.loaded = true;
         slot.error = false;
         if append {
+            let videos = Arc::make_mut(&mut slot.videos);
             for v in feed.videos {
-                if !slot.videos.iter().any(|e| e.id == v.id) {
-                    slot.videos.push(v);
+                if !videos.iter().any(|e| e.id == v.id) {
+                    videos.push(v);
                 }
             }
         } else {
-            slot.videos = feed.videos;
+            slot.videos = Arc::new(feed.videos);
             if !feed.chips.is_empty() {
-                slot.chips = feed.chips;
+                slot.chips = Arc::new(feed.chips);
             }
             slot.selected_chip = continuation;
         }
@@ -542,17 +571,20 @@ impl State {
     }
 
     pub(super) fn on_watch(&mut self, video_id: String, watch: Option<YtWatch>) {
-        if self.watching.as_deref() == Some(video_id.as_str()) {
+        let matches_active = self.watching.as_deref() == Some(video_id.as_str())
+            || self.current_video.as_ref().is_some_and(|v| v.id == video_id);
+        if matches_active {
             self.watch_loading = false;
             if let Some(w) = watch {
                 if self.chat_for.as_deref() != Some(video_id.as_str()) {
                     self.chat_for = Some(video_id);
-                    self.chat_messages.clear();
+                    Arc::make_mut(&mut self.chat_messages).clear();
                     self.chat_continuation.clone_from(&w.live_chat_continuation);
                     self.chat_in_flight = false;
                     self.chat_next_poll = 0.0;
                 }
-                self.watch_info = Some(w);
+                self.chapters = Arc::new(parse_chapters(&w.description));
+                self.watch_info = Some(Arc::new(w));
             }
         }
     }
@@ -566,16 +598,17 @@ impl State {
             self.chat_next_poll = 0.0;
             return;
         };
+        let msgs = Arc::make_mut(&mut self.chat_messages);
         for m in chat.messages {
-            let dup = !m.id.is_empty() && self.chat_messages.iter().any(|e| e.id == m.id);
+            let dup = !m.id.is_empty() && msgs.iter().any(|e| e.id == m.id);
             if !dup {
-                self.chat_messages.push(m);
+                msgs.push(m);
             }
         }
         // Cap live chat buffer so long streams stay lightweight.
-        if self.chat_messages.len() > 150 {
-            let drop_n = self.chat_messages.len() - 150;
-            self.chat_messages.drain(..drop_n);
+        if msgs.len() > 150 {
+            let drop_n = msgs.len() - 150;
+            msgs.drain(..drop_n);
         }
         self.chat_continuation = chat.continuation;
         self.chat_next_poll = -(chat.timeout_ms as f64 / 1000.0);
@@ -590,6 +623,7 @@ impl State {
             return;
         }
         if let Some(w) = &mut self.watch_info {
+            let w = Arc::make_mut(w);
             for v in videos {
                 if v.id != video_id && !w.related.iter().any(|e| e.id == v.id) {
                     w.related.push(v);
@@ -612,6 +646,7 @@ impl State {
         self.channel.error = false;
         let Some(new_page) = page else { return };
         if append && let Some(cur) = &mut self.channel.page {
+            let cur = Arc::make_mut(cur);
             for v in new_page.videos {
                 if !cur.videos.iter().any(|e| e.id == v.id) {
                     cur.videos.push(v);
@@ -624,7 +659,7 @@ impl State {
             }
             cur.continuation = new_page.continuation;
         } else {
-            self.channel.page = Some(new_page);
+            self.channel.page = Some(Arc::new(new_page));
         }
     }
 
@@ -641,6 +676,7 @@ impl State {
         self.playlist.error = false;
         let Some(new_page) = page else { return };
         if append && let Some(cur) = &mut self.playlist.page {
+            let cur = Arc::make_mut(cur);
             for v in new_page.videos {
                 if !cur.videos.iter().any(|e| e.id == v.id) {
                     cur.videos.push(v);
@@ -648,7 +684,7 @@ impl State {
             }
             cur.continuation = new_page.continuation;
         } else {
-            self.playlist.page = Some(new_page);
+            self.playlist.page = Some(Arc::new(new_page));
         }
     }
 }
@@ -880,9 +916,9 @@ fn search_bar(app: &mut App, ui: &mut Ui, avail: f32) {
             icon_at(ui, clear_r.center(), icon::X, 14.0, if cresp.hovered() { theme::text() } else { theme::text_dim() });
             if cresp.clicked() {
                 app.yt.query.clear();
-                app.yt.search_results.clear();
-                app.yt.search_channels.clear();
-                app.yt.search_playlists.clear();
+                app.yt.search_results = Arc::default();
+                app.yt.search_channels = Arc::default();
+                app.yt.search_playlists = Arc::default();
                 app.yt.search_continuation = None;
                 app.yt.searched = None;
                 app.yt.search_loading = false;
@@ -941,7 +977,7 @@ fn feed_view(app: &mut App, ui: &mut Ui, kind: FeedKind, avail: f32) {
         egui::ScrollArea::horizontal().id_salt(("yt-chips", kind)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                for c in &chips {
+                for c in chips.iter() {
                     let active = match (&selected_chip, &c.continuation) {
                         (None, _) => c.selected,
                         (Some(sel), Some(tok)) => sel == tok,
@@ -1119,7 +1155,7 @@ fn search_view(app: &mut App, ui: &mut Ui, avail: f32) {
         let channels = app.yt.search_channels.clone();
         ui.label(RichText::new(crate::tr!("yt-channels")).font(theme::semibold(14.0)).color(theme::text()));
         ui.add_space(8.0);
-        for ch in &channels {
+        for ch in channels.iter() {
             channel_row_card(app, ui, ch, avail);
             ui.add_space(8.0);
         }
@@ -1220,7 +1256,7 @@ fn channel_page(app: &mut App, ui: &mut Ui, channel_id: &str) {
                 } else {
                     let next = !subbed;
                     if let Some(c) = &mut app.yt.channel.page {
-                        c.subscribed = Some(next);
+                        Arc::make_mut(c).subscribed = Some(next);
                     }
                     app.backend.request(Req::Subscribe { channel_id: page.id.clone(), on: next });
                 }
@@ -1276,14 +1312,14 @@ fn channel_page(app: &mut App, ui: &mut Ui, channel_id: &str) {
         ui.label(RichText::new(crate::tr!("nav-empty")).font(theme::regular(13.5)).color(theme::text_dim()));
     }
 
-    if let Some(tok) = page.continuation
+    if let Some(tok) = &page.continuation
         && load_more_sentinel(ui, app.yt.channel.loading_more)
     {
         app.yt.channel.loading_more = true;
         app.backend.request(Req::YouTubeChannel {
             channel_id: channel_id.to_owned(),
             params: app.yt.channel.params.clone(),
-            continuation: Some(tok),
+            continuation: Some(tok.clone()),
             append: true,
         });
     }
@@ -1373,13 +1409,13 @@ fn playlist_page(app: &mut App, ui: &mut Ui, playlist_id: &str) {
         app.yt.open_channel(&cid, &app.backend);
     }
 
-    if let Some(tok) = page.continuation
+    if let Some(tok) = &page.continuation
         && load_more_sentinel(ui, app.yt.playlist.loading_more)
     {
         app.yt.playlist.loading_more = true;
         app.backend.request(Req::YouTubePlaylist {
             playlist_id: playlist_id.to_owned(),
-            continuation: Some(tok),
+            continuation: Some(tok.clone()),
             append: true,
         });
     }
@@ -1396,7 +1432,7 @@ fn watch_page(app: &mut App, ui: &mut Ui, now: f64) {
     let is_live = app.is_live_playing(&track.id);
 
     // Watch-page YouTube keyboard shortcuts when no text input has focus.
-    handle_watch_shortcuts(app, ui, &track, is_live);
+    handle_watch_shortcuts(app, ui, &track, is_live, now);
 
     // Top bar (YouTube Web style): Back to Home + inline Search bar + Pop-out PiP.
     ui.horizontal(|ui| {
@@ -1494,7 +1530,11 @@ fn watch_page(app: &mut App, ui: &mut Ui, now: f64) {
     }
 }
 
-fn handle_watch_shortcuts(app: &mut App, ui: &mut Ui, track: &crate::model::Track, is_live: bool) {
+fn show_osd(yt: &mut State, text: impl Into<String>, now: f64) {
+    yt.osd = Some((text.into(), now));
+}
+
+fn handle_watch_shortcuts(app: &mut App, ui: &mut Ui, track: &crate::model::Track, is_live: bool, now: f64) {
     if ui.ctx().egui_wants_keyboard_input() {
         return;
     }
@@ -1535,10 +1575,19 @@ fn handle_watch_shortcuts(app: &mut App, ui: &mut Ui, track: &crate::model::Trac
         (toggle, mute, captions, theater, pip, fs, delta, pct)
     });
     if toggle {
+        let was_playing = app.playing();
         app.toggle();
+        show_osd(&mut app.yt, if was_playing { "⏸" } else { "▶" }, now);
     }
     if mute {
         super::mini::toggle_mute(app, ui);
+        let v = app.audio.volume();
+        let lbl = if v == 0.0 {
+            crate::tr!("yt-muted").to_owned()
+        } else {
+            format!("{}%", (v * 100.0).round() as u32)
+        };
+        show_osd(&mut app.yt, lbl, now);
     }
     if captions && !is_live {
         app.yt.toggle_captions(&track.id, &app.backend);
@@ -1557,6 +1606,9 @@ fn handle_watch_shortcuts(app: &mut App, ui: &mut Ui, track: &crate::model::Trac
     if !is_live && total > 0.0 {
         if seek_delta != 0.0 {
             app.actions.push(Action::Seek((pos + seek_delta).clamp(0.0, total)));
+            let secs = seek_delta.abs() as u32;
+            let lbl = if seek_delta < 0.0 { format!("« {secs}s") } else { format!("{secs}s »") };
+            show_osd(&mut app.yt, lbl, now);
         } else if let Some(p) = seek_pct {
             app.actions.push(Action::Seek(total * p));
         }
@@ -1572,6 +1624,7 @@ fn watch_player_stage(app: &mut App, ui: &mut Ui, track: &crate::model::Track, w
     let stage_h = (width * 9.0 / 16.0).round().clamp(180.0, max_h);
     let (stage, resp) = ui.allocate_exact_size(vec2(width, stage_h), Sense::click());
     let radius = theme::corner(12.0);
+    super::nowplaying::paint_stage_ambient(app, ui, stage);
     ui.painter().rect_filled(stage, radius, Color32::BLACK);
 
     let frame = super::nowplaying::video_frame(app, ui.ctx(), track);
@@ -1628,18 +1681,57 @@ fn watch_player_stage(app: &mut App, ui: &mut Ui, track: &crate::model::Track, w
     let bar_rect = Rect::from_min_max(pos2(stage.left(), stage.bottom() - bar_h), stage.max);
     let over_bar = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| bar_rect.contains(p));
 
+    let status = app.audio.status.clone();
+    let total = status.duration().map(|d| d.as_secs_f32()).or(track.duration.map(|d| d as f32)).unwrap_or(0.0);
+    let pos = status.position_smooth().as_secs_f32();
+    let shown_pos = app.yt.scrub_frac.map_or(pos, |f| f * total);
+
     // Paint active subtitles above the control bar when visible.
     if !is_live {
-        let pos_ms = app.audio.status.position_smooth().as_millis() as u64;
+        let pos_ms = status.position_smooth().as_millis() as u64;
         let lift = 18.0 + (bar_h + 6.0) * reveal;
         paint_subtitles(app, ui, stage, &track.id, pos_ms, lift);
     }
 
     if !stream_failed {
         if resp.double_clicked() && !over_bar {
-            app.set_video_fullscreen(ui.ctx(), !app.video_full);
-        } else if resp.clicked() && !over_bar {
+            // Undo click #1's play/pause toggle so double-clicking seeks or toggles fullscreen
+            // without unintentionally pausing playback.
             app.toggle();
+            let rel_x = resp
+                .interact_pointer_pos()
+                .map_or(0.5, |p| ((p.x - stage.left()) / stage.width().max(1.0)).clamp(0.0, 1.0));
+            if !is_live && total > 0.0 && rel_x < 0.35 {
+                app.actions.push(Action::Seek((pos - 10.0).max(0.0)));
+                show_osd(&mut app.yt, "« 10s", now);
+            } else if !is_live && total > 0.0 && rel_x > 0.65 {
+                app.actions.push(Action::Seek((pos + 10.0).min(total)));
+                show_osd(&mut app.yt, "10s »", now);
+            } else {
+                app.yt.osd = None;
+                app.set_video_fullscreen(ui.ctx(), !app.video_full);
+            }
+        } else if resp.clicked() && !over_bar {
+            let was_playing = app.playing();
+            app.toggle();
+            show_osd(&mut app.yt, if was_playing { "⏸" } else { "▶" }, now);
+        }
+    }
+
+    // Transient center OSD badge (auto-fades over 0.75s, matching YouTube Web).
+    if let Some((ref osd_text, started)) = app.yt.osd {
+        let age = (now - started).max(0.0);
+        if age < 0.75 {
+            let alpha = (1.0 - ((age - 0.32) / 0.43).clamp(0.0, 1.0)) as f32;
+            let g = widgets::galley(ui, osd_text, theme::semibold(18.0), Color32::WHITE.gamma_multiply(alpha), 180.0);
+            let pill_w = (g.size().x + 28.0).max(56.0);
+            let pill_h = (g.size().y + 20.0).max(46.0);
+            let pill = Rect::from_center_size(stage.center(), vec2(pill_w, pill_h));
+            ui.painter().rect_filled(pill, pill_h / 2.0, Color32::from_black_alpha((175.0 * alpha) as u8));
+            ui.painter().galley(pill.center() - g.size() / 2.0, g, Color32::WHITE.gamma_multiply(alpha));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+        } else {
+            app.yt.osd = None;
         }
     }
 
@@ -1653,10 +1745,7 @@ fn watch_player_stage(app: &mut App, ui: &mut Ui, track: &crate::model::Track, w
         );
 
         let seek_r = Rect::from_min_max(pos2(bar_rect.left() + 12.0, bar_rect.top() + 4.0), pos2(bar_rect.right() - 12.0, bar_rect.top() + 18.0));
-        let status = app.audio.status.clone();
-        let total = status.duration().map(|d| d.as_secs_f32()).or(track.duration.map(|d| d as f32)).unwrap_or(0.0);
-        let pos = status.position_smooth().as_secs_f32();
-        let shown_pos = app.yt.scrub_frac.map_or(pos, |f| f * total);
+        let chapters = app.yt.chapters.clone();
 
         if is_live {
             let line = Rect::from_min_size(pos2(seek_r.left(), seek_r.center().y - 1.5), vec2(seek_r.width(), 3.0));
@@ -1674,26 +1763,56 @@ fn watch_player_stage(app: &mut App, ui: &mut Ui, track: &crate::model::Track, w
             fade.painter().rect_filled(track_r, line_h / 2.0, Color32::from_white_alpha(65));
             let fill_w = (track_r.width() * frac).max(0.0);
             fade.painter().rect_filled(Rect::from_min_size(track_r.min, vec2(fill_w, line_h)), line_h / 2.0, Color32::from_rgb(0xFF, 0x2E, 0x2E));
+            // Chapter segment gaps along the seek bar.
+            if total > 0.0 && !chapters.is_empty() {
+                for ch in chapters.iter() {
+                    if ch.start_secs > 0 && (ch.start_secs as f32) < total {
+                        let cx = track_r.left() + track_r.width() * (ch.start_secs as f32 / total);
+                        let gap_r = Rect::from_center_size(pos2(cx, track_r.center().y), vec2(2.0, line_h + 1.0));
+                        fade.painter().rect_filled(gap_r, 0.0, Color32::from_black_alpha(230));
+                    }
+                }
+            }
             if active_seek {
                 fade.painter().circle_filled(pos2(track_r.left() + fill_w, track_r.center().y), 6.0, Color32::from_rgb(0xFF, 0x2E, 0x2E));
-                // Hover timestamp preview tooltip above the seek bar.
+                // Hover timestamp + chapter title preview tooltip above the seek bar.
                 if let Some(hp) = sresp.hover_pos().or_else(|| sresp.interact_pointer_pos())
                     && total > 0.0
                 {
                     let hf = ((hp.x - seek_r.left()) / seek_r.width().max(1.0)).clamp(0.0, 1.0);
-                    let tip = fmt_time((hf * total) as u32);
-                    let g = widgets::galley(&fade, &tip, theme::semibold(11.0), Color32::WHITE, 64.0);
-                    let tx = hp.x.clamp(seek_r.left() + g.size().x / 2.0 + 4.0, seek_r.right() - g.size().x / 2.0 - 4.0);
-                    let pill = Rect::from_center_size(pos2(tx, bar_rect.top() - 12.0), vec2(g.size().x + 12.0, 20.0));
-                    fade.painter().rect_filled(pill, 4.0, Color32::from_black_alpha(210));
-                    fade.painter().galley(pill.center() - g.size() / 2.0, g, Color32::WHITE);
+                    let hover_secs = (hf * total) as u32;
+                    let tip = fmt_time(hover_secs);
+                    let ch_title = active_chapter(&chapters, hover_secs).map(|c| c.title.as_str());
+                    let tg = widgets::galley(&fade, &tip, theme::semibold(11.0), Color32::WHITE, 64.0);
+                    if let Some(ct) = ch_title {
+                        let max_cw = (seek_r.width() - 24.0).clamp(40.0, 260.0);
+                        let cg = widgets::galley(&fade, ct, theme::semibold(11.5), Color32::WHITE, max_cw);
+                        let pw = cg.size().x.max(tg.size().x) + 16.0;
+                        let ph = cg.size().y + tg.size().y + 10.0;
+                        let lo = seek_r.left() + pw / 2.0 + 2.0;
+                        let hi = seek_r.right() - pw / 2.0 - 2.0;
+                        let tx = if lo < hi { hp.x.clamp(lo, hi) } else { seek_r.center().x };
+                        let pill = Rect::from_center_size(pos2(tx, bar_rect.top() - ph / 2.0 - 4.0), vec2(pw, ph));
+                        fade.painter().rect_filled(pill, 6.0, Color32::from_black_alpha(220));
+                        fade.painter().galley(pos2(pill.center().x - cg.size().x / 2.0, pill.top() + 4.0), cg, Color32::WHITE);
+                        fade.painter().galley(pos2(pill.center().x - tg.size().x / 2.0, pill.bottom() - tg.size().y - 4.0), tg, Color32::from_white_alpha(220));
+                    } else {
+                        let lo = seek_r.left() + tg.size().x / 2.0 + 4.0;
+                        let hi = seek_r.right() - tg.size().x / 2.0 - 4.0;
+                        let tx = if lo < hi { hp.x.clamp(lo, hi) } else { seek_r.center().x };
+                        let pill = Rect::from_center_size(pos2(tx, bar_rect.top() - 12.0), vec2(tg.size().x + 12.0, 20.0));
+                        fade.painter().rect_filled(pill, 4.0, Color32::from_black_alpha(210));
+                        fade.painter().galley(pill.center() - tg.size() / 2.0, tg, Color32::WHITE);
+                    }
                 }
             }
             // Preview smoothly during drag; commit seek once on release or click.
             if sresp.dragged() && total > 0.0 && let Some(p) = sresp.interact_pointer_pos() {
                 app.yt.scrub_frac = Some(((p.x - seek_r.left()) / seek_r.width().max(1.0)).clamp(0.0, 1.0));
-            } else if sresp.drag_stopped() && total > 0.0 {
-                if let Some(f) = app.yt.scrub_frac.take() {
+            } else if sresp.drag_stopped() {
+                if let Some(f) = app.yt.scrub_frac.take()
+                    && total > 0.0
+                {
                     app.actions.push(Action::Seek(f * total));
                 }
             } else if sresp.clicked() && total > 0.0 && let Some(p) = sresp.interact_pointer_pos() {
@@ -1743,8 +1862,17 @@ fn watch_player_stage(app: &mut App, ui: &mut Ui, track: &crate::model::Track, w
                 format!("{} / {}", fmt_time(shown_pos as u32), fmt_time(total as u32))
             };
             ui.label(RichText::new(time_label).font(theme::semibold(12.0)).color(if is_live { Color32::from_rgb(0xFF, 0x4E, 0x4E) } else { Color32::WHITE }));
+            if !is_live
+                && width >= 660.0
+                && let Some(ch) = active_chapter(&chapters, shown_pos as u32)
+            {
+                let max_ch_w = (width - 540.0).clamp(60.0, 220.0);
+                let g = widgets::galley(ui, &format!("·  {}", ch.title), theme::regular(11.5), Color32::from_white_alpha(200), max_ch_w);
+                let (cr, _) = ui.allocate_exact_size(vec2(g.size().x.min(max_ch_w), 20.0), Sense::hover());
+                ui.painter().galley(pos2(cr.left(), cr.center().y - g.size().y / 2.0), g, Color32::from_white_alpha(200));
+            }
 
-            // Right side (YouTube Web order): Fullscreen, Theater, Miniplayer, Pop-out PiP, Quality, CC, Speed.
+            // Right side (YouTube Web order): Fullscreen, Theater, Miniplayer, Pop-out PiP, Settings gear, CC.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if overlay_icon_btn(ui, icon::EXPAND, &crate::tr!("player-with-shortcut", action = crate::tr!("player-full-screen"), key = "F")).clicked() {
                     app.set_video_fullscreen(ui.ctx(), !app.video_full);
@@ -1762,6 +1890,72 @@ fn watch_player_stage(app: &mut App, ui: &mut Ui, track: &crate::model::Track, w
                 if overlay_icon_btn(ui, icon::PICTURE_IN_PICTURE, crate::tr!("yt-popout-pip")).clicked() {
                     app.actions.push(Action::Mini(true));
                 }
+                // Unified YouTube-style Settings gear menu (Ambient mode, Speed, Quality) with HD badge.
+                let playing_h = app.video.as_ref().and_then(|(_, p)| p.as_ref()).map(|p| p.height()).unwrap_or(app.video_quality);
+                let gear_resp = overlay_icon_btn(ui, icon::SETTINGS, crate::tr!("yt-settings"));
+                if playing_h >= 720 {
+                    let badge = Rect::from_min_size(pos2(gear_resp.rect.right() - 13.0, gear_resp.rect.top() + 1.0), vec2(14.0, 9.0));
+                    ui.painter().rect_filled(badge, 2.0, Color32::from_rgb(0xFF, 0x00, 0x33));
+                    let hg = widgets::galley(ui, "HD", theme::semibold(7.5), Color32::WHITE, 18.0);
+                    ui.painter().galley(badge.center() - hg.size() / 2.0, hg, Color32::WHITE);
+                }
+                let cur_speed = if app.tempo_on { app.speed } else { 1.0 };
+                let mut picked_speed: Option<f32> = None;
+                let mut picked_quality: Option<u32> = None;
+                let mut toggle_ambient = false;
+                widgets::menu_popup(&gear_resp).align(egui::RectAlign::TOP_END).show(|ui| {
+                    widgets::menu_body(ui, 210.0);
+                    // 1. Ambient mode toggle.
+                    if super::pages::option_row(ui, crate::tr!("yt-ambient-mode"), app.ambient_light).clicked() {
+                        toggle_ambient = true;
+                    }
+                    // 2. Playback speed (VOD only).
+                    if !is_live {
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(crate::tr!("yt-speed")).font(theme::semibold(11.5)).color(theme::text_faint()));
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                            for &sp in SPEEDS {
+                                let lbl = if (sp - 1.0).abs() < 0.01 { "1x".to_owned() } else { format!("{sp}x") };
+                                if chip_btn(ui, &lbl, (cur_speed - sp).abs() < 0.01, None).clicked() {
+                                    picked_speed = Some(sp);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                    // 3. Video quality.
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(crate::tr!("settings-video-quality")).font(theme::semibold(11.5)).color(theme::text_faint()));
+                    ui.add_space(2.0);
+                    for &q in super::VIDEO_QUALITIES.iter() {
+                        let lbl = if q >= 720 { format!("{q}p60") } else { format!("{q}p") };
+                        if super::pages::option_row(ui, &lbl, q == app.video_quality).clicked() {
+                            picked_quality = Some(q);
+                            ui.close();
+                        }
+                    }
+                });
+                if toggle_ambient {
+                    app.ambient_light = !app.ambient_light;
+                    if !app.ambient_light {
+                        app.glow = None;
+                    }
+                }
+                if let Some(sp) = picked_speed {
+                    app.speed = sp;
+                    app.tempo_on = (sp - 1.0).abs() >= 0.01;
+                    let lbl = if (sp - 1.0).abs() < 0.01 { "1x".to_owned() } else { format!("{sp}x") };
+                    show_osd(&mut app.yt, lbl, now);
+                }
+                if let Some(q) = picked_quality {
+                    super::nowplaying::set_video_quality(app, q);
+                }
                 // Subtitles / CC picker (VOD only) with YouTube red underline when active.
                 if !is_live {
                     let cc_active = app.yt.caption_key.is_some();
@@ -1778,43 +1972,6 @@ fn watch_player_stage(app: &mut App, ui: &mut Ui, track: &crate::model::Track, w
                         ui.painter().rect_filled(u, 1.0, Color32::from_rgb(0xFF, 0x00, 0x33));
                     }
                     captions_popup(app, &cc_resp, &track.id, egui::RectAlign::TOP_END, 280.0);
-                }
-                // Quality picker menu (shows 60fps indicator when enabled in full window).
-                let playing_h = app.video.as_ref().and_then(|(_, p)| p.as_ref()).map(|p| p.height()).unwrap_or(app.video_quality);
-                let is_60 = app.effective_video_spec().1 && playing_h >= 720;
-                let q_label = if is_60 { format!("{playing_h}p60") } else { format!("{playing_h}p") };
-                let q_resp = overlay_pill_btn(ui, &q_label, crate::tr!("settings-video-quality"));
-                widgets::menu_popup(&q_resp).align(egui::RectAlign::TOP_END).show(|ui| {
-                    widgets::menu_body(ui, 150.0);
-                    for &q in super::VIDEO_QUALITIES.iter() {
-                        let lbl = if q >= 720 { format!("{q}p (60fps)") } else { format!("{q}p") };
-                        if super::pages::option_row(ui, &lbl, q == app.video_quality).clicked() {
-                            super::nowplaying::set_video_quality(app, q);
-                            ui.close();
-                        }
-                    }
-                });
-                // Playback speed picker (VOD only).
-                if !is_live {
-                    let cur_speed = if app.tempo_on { app.speed } else { 1.0 };
-                    let s_label = if (cur_speed - 1.0).abs() < 0.01 {
-                        "1x".to_owned()
-                    } else {
-                        let raw = format!("{cur_speed:.2}");
-                        format!("{}x", raw.trim_end_matches('0').trim_end_matches('.'))
-                    };
-                    let s_resp = overlay_pill_btn(ui, &s_label, crate::tr!("yt-speed"));
-                    widgets::menu_popup(&s_resp).align(egui::RectAlign::TOP_END).show(|ui| {
-                        widgets::menu_body(ui, 120.0);
-                        for &sp in SPEEDS {
-                            let lbl = if (sp - 1.0).abs() < 0.01 { "1x".to_owned() } else { format!("{sp}x") };
-                            if super::pages::option_row(ui, &lbl, (cur_speed - sp).abs() < 0.01).clicked() {
-                                app.speed = sp;
-                                app.tempo_on = (sp - 1.0).abs() >= 0.01;
-                                ui.close();
-                            }
-                        }
-                    });
                 }
             });
         });
@@ -1874,7 +2031,7 @@ fn watch_details_and_comments(app: &mut App, ui: &mut Ui, track: &crate::model::
                 } else {
                     let next = !subbed;
                     if let Some(w) = &mut app.yt.watch_info {
-                        w.subscribed = Some(next);
+                        Arc::make_mut(w).subscribed = Some(next);
                     }
                     app.backend.request(Req::Subscribe { channel_id: cid, on: next });
                 }
@@ -1966,7 +2123,10 @@ fn watch_details_and_comments(app: &mut App, ui: &mut Ui, track: &crate::model::
                             let short: String = w.description.chars().take(220).collect();
                             format!("{short}…")
                         };
-                        ui.add(egui::Label::new(RichText::new(shown).font(theme::regular(12.5)).color(theme::text_dim())).wrap());
+                        let desc_w = (width - 24.0).max(120.0);
+                        if let Some(secs) = paint_timestamped_text(ui, &shown, desc_w, !is_live, "yt-desc-ts") {
+                            app.actions.push(Action::Seek(secs as f32));
+                        }
                         if char_count > 220 {
                             ui.add_space(4.0);
                             let toggle_lbl = if app.yt.desc_expanded { crate::tr!("yt-show-less") } else { crate::tr!("yt-show-more") };
@@ -2060,7 +2220,7 @@ fn live_chat_panel(app: &mut App, ui: &mut Ui, video_id: &str, width: f32, now: 
                 .max_height(360.0)
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
-                    for m in &msgs {
+                    for m in msgs.iter() {
                         ui.horizontal_top(|ui| {
                             let (av_r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
                             if let Some(url) = &m.avatar {
@@ -2092,7 +2252,148 @@ fn live_chat_panel(app: &mut App, ui: &mut Ui, video_id: &str, width: f32, now: 
         });
 }
 
+fn paint_timestamped_text(ui: &mut Ui, text: &str, max_width: f32, seekable: bool, salt: &str) -> Option<u32> {
+    let ts_color = if theme::light() { Color32::from_rgb(0x06, 0x5F, 0xD4) } else { Color32::from_rgb(0x3E, 0xA6, 0xFF) };
+    let fmt = |font, color| egui::TextFormat { font_id: font, color, line_height: Some(18.0), ..Default::default() };
+    let mut job = egui::text::LayoutJob::default();
+    let mut ts_spans: Vec<(std::ops::Range<usize>, u32)> = Vec::new();
+    let mut char_idx = 0usize;
+    if seekable {
+        for part in split_timestamps(text) {
+            match part {
+                TextPart::Text(t) => {
+                    job.append(t, 0.0, fmt(theme::regular(12.5), theme::text_dim()));
+                    char_idx += t.chars().count();
+                }
+                TextPart::Timestamp(t, secs) => {
+                    let len = t.chars().count();
+                    job.append(t, 0.0, fmt(theme::semibold(12.5), ts_color));
+                    ts_spans.push((char_idx..char_idx + len, secs));
+                    char_idx += len;
+                }
+            }
+        }
+    } else {
+        job.append(text, 0.0, fmt(theme::regular(12.5), theme::text_dim()));
+    }
+    job.wrap.max_width = max_width;
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let (rect, _) = ui.allocate_exact_size(vec2(max_width.min(galley.size().x.max(1.0)), galley.size().y), Sense::hover());
+    ui.painter().galley(rect.min, galley.clone(), theme::text_dim());
+    let mut clicked_secs = None;
+    for (idx, (range, secs)) in ts_spans.iter().enumerate() {
+        let mut start_c = egui::text::CCursor::new(range.start);
+        start_c.prefer_next_row = true;
+        let start_r = galley.pos_from_cursor(start_c);
+        let end_r = galley.pos_from_cursor(egui::text::CCursor::new(range.end));
+        if (end_r.min.x - start_r.min.x).abs() < 2.0 && (end_r.min.y - start_r.min.y).abs() < 2.0 {
+            continue;
+        }
+        let ts_rect = if (start_r.min.y - end_r.min.y).abs() < 2.0 {
+            Rect::from_min_max(rect.min + start_r.min.to_vec2(), rect.min + end_r.max.to_vec2())
+        } else {
+            Rect::from_min_max(rect.min + start_r.min.to_vec2(), pos2(rect.min.x + galley.size().x, rect.min.y + start_r.max.y))
+        };
+        let tresp = ui
+            .interact(ts_rect.expand2(vec2(1.0, 1.0)), ui.scope_id().with((salt, idx)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if tresp.hovered() {
+            ui.painter().hline(ts_rect.x_range(), ts_rect.bottom() - 1.0, egui::Stroke::new(1.0, ts_color));
+        }
+        if tresp.clicked() {
+            clicked_secs = Some(*secs);
+        }
+    }
+    clicked_secs
+}
+
+fn watch_playlist_queue_box(app: &mut App, ui: &mut Ui, video_id: &str, width: f32) {
+    if app.yt.playlist_queue.is_empty() {
+        return;
+    }
+    let total = app.yt.playlist_queue.len();
+    let cur_idx = app.yt.playlist_queue.iter().position(|v| v.id == video_id);
+    let mut play_pick: Option<YtVideo> = None;
+    let mut clear_queue = false;
+
+    egui::Frame::new()
+        .fill(theme::glass(0.05))
+        .stroke(egui::Stroke::new(1.0, theme::glass(0.10)))
+        .corner_radius(theme::corner(12.0))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width((width - 20.0).max(160.0));
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                icon_at(ui, ir.center(), icon::LIST_MUSIC, 14.0, theme::text());
+                let pos_text = match cur_idx {
+                    Some(i) => format!("{} · {}/{}", crate::tr!("yt-queue"), i + 1, total),
+                    None => format!("{} · {total}", crate::tr!("yt-queue")),
+                };
+                ui.label(RichText::new(pos_text).font(theme::semibold(13.5)).color(theme::text()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::icon_button(ui, icon::X, 13.0, crate::tr!("ui-close"), false).clicked() {
+                        clear_queue = true;
+                    }
+                    let chev = if app.yt.playlist_queue_collapsed { icon::CHEVRON_DOWN } else { icon::CHEVRON_UP };
+                    if widgets::icon_button(ui, chev, 13.0, crate::tr!("yt-queue"), false).clicked() {
+                        app.yt.playlist_queue_collapsed = !app.yt.playlist_queue_collapsed;
+                    }
+                });
+            });
+            if app.yt.playlist_queue_collapsed {
+                return;
+            }
+            ui.add_space(6.0);
+            let inner_w = (width - 26.0).max(150.0);
+            egui::ScrollArea::vertical()
+                .id_salt(("yt-watch-pl-queue", total))
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for (idx, v) in app.yt.playlist_queue.iter().enumerate() {
+                        let active = v.id == video_id;
+                        let row_h = 54.0;
+                        let (rect, resp) = ui.allocate_exact_size(vec2(inner_w, row_h), Sense::click());
+                        if !ui.is_rect_visible(rect) {
+                            continue;
+                        }
+                        let resp = named(resp, &v.title).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if active {
+                            ui.painter().rect_filled(rect, 8.0, theme::glass(0.12));
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(rect, 8.0, theme::glass(0.07));
+                        }
+                        let idx_x = rect.left() + 4.0;
+                        if active {
+                            icon_at(ui, pos2(idx_x + 8.0, rect.center().y), icon::PLAY, 11.0, Color32::from_rgb(0xFF, 0x2E, 0x2E));
+                        } else {
+                            text_at(ui, pos2(idx_x, rect.center().y - 6.0), &(idx + 1).to_string(), theme::regular(11.0), theme::text_faint(), 18.0);
+                        }
+                        let thumb_r = Rect::from_min_size(pos2(rect.left() + 24.0, rect.top() + 4.0), vec2(82.0, row_h - 8.0));
+                        paint_yt_thumb(ui, thumb_r, &v.thumbs, theme::corner(5.0), 1.0);
+                        paint_thumb_badge(ui, thumb_r, v, true);
+                        let tx = thumb_r.right() + 8.0;
+                        let tw = (rect.right() - tx - 6.0).max(40.0);
+                        text_at(ui, pos2(tx, rect.top() + 8.0), &v.title, theme::semibold(12.0), theme::text(), tw);
+                        text_at(ui, pos2(tx, rect.top() + 28.0), &v.channel, theme::regular(11.0), theme::text_dim(), tw);
+                        if resp.clicked() && !active {
+                            play_pick = Some(v.clone());
+                        }
+                    }
+                });
+        });
+    ui.add_space(12.0);
+
+    if clear_queue {
+        app.yt.playlist_queue.clear();
+    } else if let Some(video) = play_pick {
+        app.actions.push(Action::PlayYouTube { video, pip: false });
+    }
+}
+
 fn watch_related_column(app: &mut App, ui: &mut Ui, video_id: &str, width: f32) {
+    watch_playlist_queue_box(app, ui, video_id, width);
     ui.horizontal(|ui| {
         ui.label(RichText::new(crate::tr!("ui-up-next")).font(theme::semibold(15.0)).color(theme::text()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2108,12 +2409,13 @@ fn watch_related_column(app: &mut App, ui: &mut Ui, video_id: &str, width: f32) 
         return;
     }
 
-    let (related, cont) = app
-        .yt
-        .watch_info
-        .as_ref()
-        .map(|w| (w.related.clone(), w.related_continuation.clone()))
-        .unwrap_or_default();
+    let watch = app.yt.watch_info.clone();
+    let Some(watch) = watch else {
+        ui.label(RichText::new(crate::tr!("nav-empty")).font(theme::regular(12.5)).color(theme::text_dim()));
+        return;
+    };
+    let related = &watch.related;
+    let cont = watch.related_continuation.clone();
     if related.is_empty() {
         ui.label(RichText::new(crate::tr!("nav-empty")).font(theme::regular(12.5)).color(theme::text_dim()));
         return;
@@ -2122,7 +2424,7 @@ fn watch_related_column(app: &mut App, ui: &mut Ui, video_id: &str, width: f32) 
     let accent = app.accent_color();
     let mut play: Option<(YtVideo, bool)> = None;
     let mut open_ch: Option<String> = None;
-    for v in &related {
+    for v in related {
         if let Some(ev) = related_row(ui, v, width, accent) {
             match ev {
                 RowEvent::Play(pip) => play = Some((v.clone(), pip)),
@@ -2679,8 +2981,25 @@ pub fn floating_miniplayer(app: &mut App, ctx: &egui::Context, screen: Rect, und
     let card_w = (screen.width() - 32.0).clamp(240.0, 356.0);
     let video_h = (card_w * 9.0 / 16.0).round();
     let footer_h = 54.0;
-    let card_h = video_h + footer_h;
+    let queue_items: Vec<YtVideo> = if !app.yt.playlist_queue.is_empty() {
+        app.yt.playlist_queue.clone()
+    } else {
+        app.yt
+            .watch_info
+            .as_ref()
+            .map(|w| w.related.clone())
+            .unwrap_or_default()
+    };
+    let has_queue = !queue_items.is_empty();
     let margin = 16.0;
+    let max_list_h = (screen.height() - under_bar - video_h - footer_h - 2.0 * margin - 30.0).clamp(50.0, 190.0);
+    let list_h = if app.yt.miniplayer_queue_open && has_queue {
+        (queue_items.len() as f32 * 50.0).min(max_list_h)
+    } else {
+        0.0
+    };
+    let drawer_h = if list_h > 0.0 { 30.0 + list_h } else { 0.0 };
+    let card_h = drawer_h + video_h + footer_h;
     let pos = pos2(
         (screen.right() - card_w - margin).max(screen.left() + margin),
         (screen.bottom() - under_bar - card_h - margin).max(screen.top() + margin),
@@ -2705,14 +3024,72 @@ pub fn floating_miniplayer(app: &mut App, ctx: &egui::Context, screen: Rect, und
             let mut expand_watch = false;
             let mut popout_pip = false;
             let mut dismiss = false;
+            let mut play_from_drawer: Option<YtVideo> = None;
 
             frame.show(ui, |ui| {
                 ui.set_width(card_w);
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
 
+                // Optional collapsible Up Next / Playlist Queue drawer stacked directly above the video.
+                if drawer_h > 0.0 {
+                    let (hdr, _) = ui.allocate_exact_size(vec2(card_w, 30.0), Sense::hover());
+                    text_at(
+                        ui,
+                        pos2(hdr.left() + 12.0, hdr.center().y - 7.0),
+                        &format!("{} · {}", crate::tr!("ui-up-next"), queue_items.len()),
+                        theme::semibold(12.0),
+                        theme::text(),
+                        card_w - 52.0,
+                    );
+                    let close_q = Rect::from_center_size(pos2(hdr.right() - 18.0, hdr.center().y), Vec2::splat(22.0));
+                    let cq = named(ui.interact(close_q, ui.scope_id().with("yt-mp-q-close"), Sense::click()), crate::tr!("ui-close"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if cq.hovered() {
+                        ui.painter().circle_filled(close_q.center(), 11.0, theme::glass(0.12));
+                    }
+                    icon_at(ui, close_q.center(), icon::X, 12.0, theme::text_dim());
+                    if cq.clicked() {
+                        app.yt.miniplayer_queue_open = false;
+                    }
+                    ui.painter().hline(hdr.x_range(), hdr.bottom(), egui::Stroke::new(1.0, theme::glass(0.10)));
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("yt-mp-queue-scroll")
+                        .max_height(list_h)
+                        .show(ui, |ui| {
+                            for v in &queue_items {
+                                let active = v.id == track.id;
+                                let (rr, rresp) = ui.allocate_exact_size(vec2(card_w, 50.0), Sense::click());
+                                if !ui.is_rect_visible(rr) {
+                                    continue;
+                                }
+                                let rresp = named(rresp, &v.title).on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if active {
+                                    ui.painter().rect_filled(rr, 0.0, theme::glass(0.12));
+                                } else if rresp.hovered() {
+                                    ui.painter().rect_filled(rr, 0.0, theme::glass(0.07));
+                                }
+                                let tr = Rect::from_min_size(pos2(rr.left() + 10.0, rr.top() + 5.0), vec2(70.0, 40.0));
+                                paint_yt_thumb(ui, tr, &v.thumbs, theme::corner(4.0), 1.0);
+                                let tx = tr.right() + 8.0;
+                                let tw = (rr.right() - tx - 10.0).max(40.0);
+                                text_at(ui, pos2(tx, rr.top() + 8.0), &v.title, theme::semibold(11.5), theme::text(), tw);
+                                text_at(ui, pos2(tx, rr.top() + 26.0), &v.channel, theme::regular(10.5), theme::text_dim(), tw);
+                                if rresp.clicked() && !active {
+                                    play_from_drawer = Some(v.clone());
+                                }
+                            }
+                        });
+                    ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0, theme::glass(0.12)));
+                }
+
                 // 16:9 live video stage.
                 let (stage, vresp) = ui.allocate_exact_size(vec2(card_w, video_h), Sense::click());
-                let top_radius = egui::CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 };
+                let top_radius = if drawer_h > 0.0 {
+                    egui::CornerRadius::ZERO
+                } else {
+                    egui::CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 }
+                };
                 ui.painter().rect_filled(stage, top_radius, Color32::BLACK);
 
                 let tex = super::nowplaying::video_frame(app, ui.ctx(), &track);
@@ -2723,7 +3100,7 @@ pub fn floating_miniplayer(app: &mut App, ctx: &egui::Context, screen: Rect, und
                         .corner_radius(top_radius)
                         .paint_at(ui, Rect::from_center_size(stage.center(), fit));
                 } else {
-                    paint_cover_wide(ui, stage, &track.thumbs, 12.0, 1.0);
+                    paint_cover_wide(ui, stage, &track.thumbs, if drawer_h > 0.0 { 0.0 } else { 12.0 }, 1.0);
                     if app.buffering {
                         ui.painter().rect_filled(stage, top_radius, Color32::from_black_alpha(95));
                         let a = now as f32 * 6.0;
@@ -2832,36 +3209,78 @@ pub fn floating_miniplayer(app: &mut App, ctx: &egui::Context, screen: Rect, und
                         button_hit = true;
                     }
                 }
+
+                // Interactive YouTube Red progress bar along the bottom edge of the video.
+                let seek_hit = Rect::from_min_max(pos2(stage.left(), stage.bottom() - 10.0), stage.max);
+                if is_live {
+                    let prog_r = Rect::from_min_max(pos2(stage.left(), stage.bottom() - 3.0), stage.max);
+                    ui.painter().rect_filled(prog_r, 0.0, Color32::from_rgb(0xFF, 0x00, 0x33));
+                } else {
+                    let total = app.audio.status.duration().map(|d| d.as_secs_f32()).or(track.duration.map(|d| d as f32)).unwrap_or(0.0);
+                    let p = app.audio.status.position_smooth().as_secs_f32();
+                    let sresp = ui.interact(seek_hit, ui.scope_id().with("yt-mp-seek"), Sense::click_and_drag())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if sresp.hovered() || sresp.dragged() || sresp.drag_stopped() || sresp.clicked() {
+                        button_hit = true;
+                    }
+                    let frac = if total > 0.0 {
+                        app.yt.mini_scrub_frac.unwrap_or_else(|| (p / total).clamp(0.0, 1.0))
+                    } else {
+                        0.0
+                    };
+                    let active_seek = sresp.hovered() || sresp.dragged() || app.yt.mini_scrub_frac.is_some();
+                    let bar_h = if active_seek { 5.0 } else { 3.0 };
+                    let prog_r = Rect::from_min_max(pos2(stage.left(), stage.bottom() - bar_h), stage.max);
+                    ui.painter().rect_filled(prog_r, 0.0, Color32::from_white_alpha(65));
+                    let fill_w = prog_r.width() * frac;
+                    ui.painter().rect_filled(Rect::from_min_size(prog_r.min, vec2(fill_w, bar_h)), 0.0, Color32::from_rgb(0xFF, 0x00, 0x33));
+                    if active_seek {
+                        ui.painter().circle_filled(pos2(prog_r.left() + fill_w, prog_r.center().y), 5.5, Color32::from_rgb(0xFF, 0x00, 0x33));
+                        if let Some(hp) = sresp.hover_pos().or_else(|| sresp.interact_pointer_pos())
+                            && total > 0.0
+                        {
+                            let hf = ((hp.x - prog_r.left()) / prog_r.width().max(1.0)).clamp(0.0, 1.0);
+                            let tip = fmt_time((hf * total) as u32);
+                            let g = widgets::galley(ui, &tip, theme::semibold(10.5), Color32::WHITE, 60.0);
+                            let lo = prog_r.left() + g.size().x / 2.0 + 6.0;
+                            let hi = prog_r.right() - g.size().x / 2.0 - 6.0;
+                            let tx = if lo < hi { hp.x.clamp(lo, hi) } else { prog_r.center().x };
+                            let pill = Rect::from_center_size(pos2(tx, prog_r.top() - 12.0), vec2(g.size().x + 10.0, 18.0));
+                            ui.painter().rect_filled(pill, 4.0, Color32::from_black_alpha(215));
+                            ui.painter().galley(pill.center() - g.size() / 2.0, g, Color32::WHITE);
+                        }
+                    }
+                    if sresp.dragged() && total > 0.0 && let Some(pt) = sresp.interact_pointer_pos() {
+                        app.yt.mini_scrub_frac = Some(((pt.x - prog_r.left()) / prog_r.width().max(1.0)).clamp(0.0, 1.0));
+                    } else if sresp.drag_stopped() {
+                        if let Some(f) = app.yt.mini_scrub_frac.take()
+                            && total > 0.0
+                        {
+                            app.actions.push(Action::Seek(f * total));
+                        }
+                    } else if sresp.clicked() && total > 0.0 && let Some(pt) = sresp.interact_pointer_pos() {
+                        let f = ((pt.x - prog_r.left()) / prog_r.width().max(1.0)).clamp(0.0, 1.0);
+                        app.yt.mini_scrub_frac = None;
+                        app.actions.push(Action::Seek(f * total));
+                    }
+                }
+
                 if vresp.clicked() && !button_hit {
                     expand_watch = true;
                 }
 
-                // 3px YouTube Red progress bar along the bottom edge of the video.
-                let prog_r = Rect::from_min_max(pos2(stage.left(), stage.bottom() - 3.0), stage.max);
-                ui.painter().rect_filled(prog_r, 0.0, Color32::from_white_alpha(65));
-                let frac = if is_live {
-                    1.0
-                } else {
-                    let total = app.audio.status.duration().map(|d| d.as_secs_f32()).or(track.duration.map(|d| d as f32)).unwrap_or(0.0);
-                    let p = app.audio.status.position_smooth().as_secs_f32();
-                    if total > 0.0 { (p / total).clamp(0.0, 1.0) } else { 0.0 }
-                };
-                ui.painter().rect_filled(
-                    Rect::from_min_size(prog_r.min, vec2(prog_r.width() * frac, 3.0)),
-                    0.0,
-                    Color32::from_rgb(0xFF, 0x00, 0x33),
-                );
-
-                // Bottom metadata strip: clickable to return to the Watch page.
+                // Bottom metadata strip: clickable to return to the Watch page, plus Queue toggle button.
                 let (foot, fresp) = ui.allocate_exact_size(vec2(card_w, footer_h), Sense::click());
                 let fresp = named(fresp, &track.title)
                     .on_hover_text(crate::tr!("yt-expand-watch"))
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let mut q_hit = false;
                 if fresp.hovered() {
                     let bot_radius = egui::CornerRadius { nw: 0, ne: 0, sw: 12, se: 12 };
                     ui.painter().rect_filled(foot, bot_radius, theme::glass(0.06));
                 }
-                let text_w = (foot.width() - 24.0).max(40.0);
+                let reserve_right = if has_queue { 44.0 } else { 12.0 };
+                let text_w = (foot.width() - 12.0 - reserve_right).max(40.0);
                 let title = app
                     .yt
                     .watch_info
@@ -2877,12 +3296,34 @@ pub fn floating_miniplayer(app: &mut App, ctx: &egui::Context, screen: Rect, und
                     .unwrap_or_else(|| track.artist_line());
                 text_at(ui, pos2(foot.left() + 12.0, foot.top() + 9.0), title, theme::semibold(12.5), theme::text(), text_w);
                 text_at(ui, pos2(foot.left() + 12.0, foot.top() + 28.0), &channel, theme::regular(11.5), theme::text_dim(), text_w);
-                if fresp.clicked() {
+                if has_queue {
+                    let q_r = Rect::from_center_size(pos2(foot.right() - 22.0, foot.center().y), Vec2::splat(28.0));
+                    let qresp = named(ui.interact(q_r, ui.scope_id().with("yt-mp-q-btn"), Sense::click()), crate::tr!("yt-queue"))
+                        .on_hover_text(crate::tr!("yt-queue"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if app.yt.miniplayer_queue_open || qresp.hovered() {
+                        ui.painter().circle_filled(q_r.center(), 14.0, theme::glass(if app.yt.miniplayer_queue_open { 0.16 } else { 0.10 }));
+                    }
+                    icon_at(
+                        ui,
+                        q_r.center(),
+                        icon::LIST_MUSIC,
+                        15.0,
+                        if app.yt.miniplayer_queue_open { app.accent_color() } else { theme::text_dim() },
+                    );
+                    if qresp.clicked() {
+                        app.yt.miniplayer_queue_open = !app.yt.miniplayer_queue_open;
+                        q_hit = true;
+                    }
+                }
+                if fresp.clicked() && !q_hit {
                     expand_watch = true;
                 }
             });
 
-            if expand_watch {
+            if let Some(video) = play_from_drawer {
+                app.play_youtube_in_place(video, true);
+            } else if expand_watch {
                 app.page = super::Page::YouTube;
                 app.yt.open_watch(&track.id, &app.backend);
             } else if popout_pip {

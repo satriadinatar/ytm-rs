@@ -451,7 +451,7 @@ fn decode_and_push_h264_segment(
             if !sink.wait_room(Duration::from_millis(600)) {
                 break;
             }
-            sink.push(pts, video::yuv_to_image(&yuv));
+            sink.push(pts, video::yuv_to_image(&yuv, sink.half_res()));
         }
     }
     (emitted, next_pts)

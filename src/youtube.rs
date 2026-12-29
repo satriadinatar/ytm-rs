@@ -1807,6 +1807,205 @@ fn format_duration(secs: u32) -> String {
     }
 }
 
+/// A single chapter parsed from a YouTube video's description (e.g. `0:00 Intro`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YtChapter {
+    pub start_secs: u32,
+    pub title: String,
+}
+
+/// Piece of a description or comment split into plain text and clickable timestamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextPart<'a> {
+    Text(&'a str),
+    Timestamp(&'a str, u32),
+}
+
+/// Parse a standalone `M:SS`, `MM:SS`, `H:MM:SS`, or `HH:MM:SS` token into total seconds.
+fn parse_timestamp_token(s: &str) -> Option<u32> {
+    let mut parts = s.split(':');
+    let a = parts.next()?;
+    let b = parts.next()?;
+    let c = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    match c {
+        None => {
+            if !(1..=2).contains(&a.len()) || b.len() != 2 {
+                return None;
+            }
+            let mins: u32 = a.parse().ok()?;
+            let secs: u32 = b.parse().ok()?;
+            (secs < 60).then_some(mins * 60 + secs)
+        }
+        Some(sec_str) => {
+            if !(1..=2).contains(&a.len()) || b.len() != 2 || sec_str.len() != 2 {
+                return None;
+            }
+            let hours: u32 = a.parse().ok()?;
+            let mins: u32 = b.parse().ok()?;
+            let secs: u32 = sec_str.parse().ok()?;
+            (mins < 60 && secs < 60).then_some(hours * 3600 + mins * 60 + secs)
+        }
+    }
+}
+
+fn is_ts_left_boundary(c: Option<char>) -> bool {
+    !matches!(c, Some(ch) if ch.is_alphanumeric() || matches!(ch, ':' | '.' | '_' | '/' | '@'))
+}
+
+fn is_ts_right_boundary(c: Option<char>) -> bool {
+    !matches!(c, Some(ch) if ch.is_alphanumeric() || matches!(ch, ':' | '.' | '_' | '/' | '%'))
+}
+
+fn in_url_word(text: &str, idx: usize) -> bool {
+    let word_start = text[..idx]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(0, |(p, c)| p + c.len_utf8());
+    let prefix = &text[word_start..idx];
+    let lower = prefix.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.")
+}
+
+/// Split `text` into alternating plain text and valid clickable timestamp spans (`M:SS` /
+/// `H:MM:SS`) without false positives inside URLs, version numbers, or invalid times.
+/// Concatenating all emitted slices reconstructs `text` losslessly.
+pub fn split_timestamps(text: &str) -> Vec<TextPart<'_>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut plain_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let prev_char = text[..i].chars().next_back();
+            if is_ts_left_boundary(prev_char) && !in_url_word(text, i) {
+                let mut end = i;
+                while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b':') {
+                    end += 1;
+                }
+                let candidate = &text[i..end];
+                let next_char = text[end..].chars().next();
+                if candidate.contains(':')
+                    && is_ts_right_boundary(next_char)
+                    && let Some(secs) = parse_timestamp_token(candidate)
+                {
+                    if i > plain_start {
+                        out.push(TextPart::Text(&text[plain_start..i]));
+                    }
+                    out.push(TextPart::Timestamp(candidate, secs));
+                    plain_start = end;
+                    i = end;
+                    continue;
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    if plain_start < text.len() {
+        out.push(TextPart::Text(&text[plain_start..]));
+    }
+    out
+}
+
+/// Extract YouTube-style video chapters from a video description.
+///
+/// Matches lines containing a timestamp (either leading like `0:00 Intro` / `03:45 - Chorus`
+/// or trailing like `Intro - 0:00`), requiring at least 2 chapters in strictly increasing
+/// order starting at `0:00` so stray timestamps in prose aren't mistaken for chapters.
+pub fn parse_chapters(description: &str) -> Vec<YtChapter> {
+    fn trim_title(s: &str) -> &str {
+        let mut s = s
+            .trim()
+            .trim_start_matches([')', ']'])
+            .trim_end_matches(['(', '['])
+            .trim()
+            .trim_matches(['-', '–', '—', ':', '|', '•', '·'])
+            .trim();
+        loop {
+            if let Some(inner) = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+                s = inner.trim();
+            } else if let Some(inner) = s.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+                s = inner.trim();
+            } else {
+                break;
+            }
+        }
+        s
+    }
+    let mut chapters: Vec<YtChapter> = Vec::new();
+    for raw_line in description.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parts = split_timestamps(line);
+        let mut ts_indices = parts.iter().enumerate().filter_map(|(idx, p)| match p {
+            TextPart::Timestamp(_, secs) => Some((idx, *secs)),
+            TextPart::Text(_) => None,
+        });
+        let Some((ts_idx, secs)) = ts_indices.next() else {
+            continue;
+        };
+        if ts_indices.next().is_some() {
+            // Multiple timestamps on one line (e.g. a range `0:00 - 1:30`): keep the first
+            // only if it's at the start and text follows after the range.
+            if ts_idx > 1 {
+                continue;
+            }
+        }
+        let before: String = parts[..ts_idx]
+            .iter()
+            .filter_map(|p| match p {
+                TextPart::Text(t) => Some(*t),
+                TextPart::Timestamp(_, _) => None,
+            })
+            .collect();
+        let after: String = parts[ts_idx + 1..]
+            .iter()
+            .filter_map(|p| match p {
+                TextPart::Text(t) => Some(*t),
+                TextPart::Timestamp(_, _) => None,
+            })
+            .collect();
+        let before_clean = trim_title(&before);
+        let after_clean = trim_title(&after);
+        let title = if !after_clean.is_empty() && before_clean.is_empty() {
+            after_clean
+        } else if !before_clean.is_empty() && after_clean.is_empty() {
+            before_clean
+        } else if !after_clean.is_empty() {
+            after_clean
+        } else {
+            continue;
+        };
+        if title.is_empty() {
+            continue;
+        }
+        if chapters.is_empty() {
+            if secs != 0 {
+                continue;
+            }
+            chapters.push(YtChapter { start_secs: secs, title: title.to_owned() });
+        } else if let Some(last) = chapters.last()
+            && secs > last.start_secs
+        {
+            chapters.push(YtChapter { start_secs: secs, title: title.to_owned() });
+        }
+    }
+    if chapters.len() >= 2 { chapters } else { Vec::new() }
+}
+
+/// Return the chapter active at `secs`, if any.
+pub fn active_chapter(chapters: &[YtChapter], secs: u32) -> Option<&YtChapter> {
+    let idx = chapters.partition_point(|c| c.start_secs <= secs);
+    idx.checked_sub(1).and_then(|i| chapters.get(i))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2204,5 +2403,59 @@ mod tests {
         assert_eq!(chat.messages[0].avatar.as_deref(), Some("https://yt3.ggpht.com/own.jpg"));
         assert_eq!(chat.continuation.as_deref(), Some("chat_tok_2"));
         assert_eq!(chat.timeout_ms, 3500);
+    }
+
+    #[test]
+    fn splits_timestamps_cleanly_without_url_or_ratio_false_positives() {
+        let sample = "Jump to\u{00A0}03:45\u{3000}or (1:12:30)! Visit https://example.com:8080/12:34 or v1.2:30, ignore 12:99 and 0:5.";
+        let parts = split_timestamps(sample);
+        let reconstructed: String = parts
+            .iter()
+            .map(|p| match p {
+                TextPart::Text(t) | TextPart::Timestamp(t, _) => *t,
+            })
+            .collect();
+        assert_eq!(reconstructed, sample);
+        let found: Vec<(&str, u32)> = parts
+            .iter()
+            .filter_map(|p| match p {
+                TextPart::Timestamp(t, s) => Some((*t, *s)),
+                TextPart::Text(_) => None,
+            })
+            .collect();
+        assert_eq!(found, vec![("03:45", 225), ("1:12:30", 4350)]);
+    }
+
+    #[test]
+    fn parses_chapters_from_description_and_finds_active() {
+        let desc = "Check out this session!\n\
+                    0:00 Intro (Live)\n\
+                    01:30 - First Song\n\
+                    12:05 (Acoustic Solo)\n\
+                    1:02:10 Encore\n\
+                    Thanks for watching!";
+        let chs = parse_chapters(desc);
+        assert_eq!(chs.len(), 4);
+        assert_eq!(chs[0], YtChapter { start_secs: 0, title: "Intro (Live)".into() });
+        assert_eq!(chs[1], YtChapter { start_secs: 90, title: "First Song".into() });
+        assert_eq!(chs[2], YtChapter { start_secs: 725, title: "Acoustic Solo".into() });
+        assert_eq!(chs[3], YtChapter { start_secs: 3730, title: "Encore".into() });
+
+        assert_eq!(active_chapter(&chs, 0).map(|c| c.title.as_str()), Some("Intro (Live)"));
+        assert_eq!(active_chapter(&chs, 89).map(|c| c.title.as_str()), Some("Intro (Live)"));
+        assert_eq!(active_chapter(&chs, 90).map(|c| c.title.as_str()), Some("First Song"));
+        assert_eq!(active_chapter(&chs, 4000).map(|c| c.title.as_str()), Some("Encore"));
+
+        // Trailing and bracketed timestamps (`[0:00] Title`, `Title (4:15)`) also work.
+        let trailing = "[0:00] Opening\nMain Talk (4:15)";
+        let tchs = parse_chapters(trailing);
+        assert_eq!(tchs.len(), 2);
+        assert_eq!(tchs[0].title, "Opening");
+        assert_eq!(tchs[1].title, "Main Talk");
+
+        // Stray non-zero timestamps without 0:00 start are ignored.
+        assert!(parse_chapters("Skip to 2:15 for the demo\nBest part at 5:40").is_empty());
+        // Single chapter is ignored.
+        assert!(parse_chapters("0:00 Only one").is_empty());
     }
 }

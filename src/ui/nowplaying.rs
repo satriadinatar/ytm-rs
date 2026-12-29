@@ -2090,6 +2090,29 @@ fn paint_glow(app: &mut App, ui: &mut Ui, rect: Rect, clip: Rect) {
     painter.rect_filled(rect, 0.0, theme::shade(0.25));
 }
 
+/// Soft YouTube Web-style ambient color aura painted behind the Watch page video stage
+/// using the already-sampled 10 Hz `app.glow` texture.
+pub(super) fn paint_stage_ambient(app: &mut App, ui: &mut Ui, stage: Rect) {
+    if !app.ambient_light || theme::light() {
+        return;
+    }
+    let Some(Glow { current, target, tex }) = &mut app.glow else { return };
+    let k = (ui.input(|i| i.stable_dt) * 2.5).clamp(0.0, 1.0);
+    for (c, t) in current.iter_mut().zip(target.iter()) {
+        for i in 0..3 {
+            c[i] += (t[i] - c[i]) * k;
+        }
+    }
+    let [w, h] = crate::video::GLOW_SIZE;
+    let pixels = current.iter().map(|c| Color32::from_rgb(c[0] as u8, c[1] as u8, c[2] as u8)).collect();
+    overwrite(tex, egui::ColorImage { size: [w, h], source_size: vec2(w as f32, h as f32), pixels });
+    let aura = stage.expand2(vec2(34.0, 28.0));
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    mesh.add_rect_with_uv(aura, uv, Color32::from_white_alpha(58));
+    ui.painter().add(egui::Shape::mesh(mesh));
+}
+
 /// A song's animated cover: asked for, then playing once found.
 pub(super) struct CoverClip {
     pub id: String,
@@ -2230,6 +2253,7 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
     }
     // On its way at another quality: the last picture stays up meanwhile.
     let Some(player) = app.video.as_ref()?.1.as_ref() else { return app.video_frame.clone() };
+    player.set_half_res(app.youtube_miniplayer_active());
     if player.failed() {
         return None;
     }

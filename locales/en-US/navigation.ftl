@@ -129,3 +129,7 @@ yt-expand-watch = Expand
 yt-next-prefix = Next: { $title }
 yt-audio-mode = Audio mini player
 yt-video-mode = Video PiP
+yt-settings = Settings
+yt-ambient-mode = Ambient mode
+yt-queue = Queue
+yt-muted = Muted
