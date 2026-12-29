@@ -821,6 +821,7 @@ pub struct App {
     /// frame, and when it was last looked at.
     video_content: Option<egui::Rect>,
     video_content_at: f64,
+    video_glow_at: f64,
     /// The glow around a video, from its colours.
     ambient_light: bool,
     glow: Option<nowplaying::Glow>,
@@ -1534,6 +1535,7 @@ impl App {
             video_fill: get("video_fill").is_some_and(|v| v == "1"),
             video_content: None,
             video_content_at: 0.0,
+            video_glow_at: 0.0,
             ambient_light: get("ambient_light").is_none_or(|v| v == "1"),
             glow: None,
             animated_covers: std::env::var_os("YTM_CANVAS").is_some() || get("animated_covers").is_some_and(|v| v == "1"),
@@ -2182,6 +2184,20 @@ impl App {
             && self.page == Page::YouTube
             && self.yt.watching.is_some()
             && self.current_id().is_some_and(|id| self.yt.watching.as_deref() == Some(id))
+    }
+
+    /// True when a YouTube video is playing while the user browses outside the Watch page
+    /// (Home, Search, Subscriptions, Channel, Playlist, or another tab), showing YouTube
+    /// Web's floating bottom-right miniplayer inside the main window.
+    pub(super) fn youtube_miniplayer_active(&self) -> bool {
+        !self.mini.busy()
+            && !self.settings_open
+            && !self.np_open
+            && !self.fullscreen
+            && !self.youtube_watch_open()
+            && self.current_id().is_some_and(|id| {
+                self.is_youtube_playing(id) && self.yt.miniplayer_dismissed.as_deref() != Some(id)
+            })
     }
 
     /// Effective `(max_height, allow_60fps)` for video playback: Mini PiP is capped at
@@ -3155,8 +3171,10 @@ impl eframe::App for App {
                         nowplaying::video_fullscreen(self, ui, screen, &track, now);
                     });
             }
+        } else if self.youtube_miniplayer_active() {
+            youtube::floating_miniplayer(self, &ctx, screen, under_bar, now);
         } else if !self.youtube_watch_open() && (self.cover_clip.is_some() || self.video.is_some()) {
-            // Neither Now playing nor the YouTube watch page is showing video.
+            // Neither Now playing, the YouTube watch page, nor the floating miniplayer is showing video.
             self.drop_cover_clip(now);
             self.video = None;
             self.video_spec = None;

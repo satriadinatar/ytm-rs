@@ -831,7 +831,14 @@ impl App {
         // A song running into the next crossfades (so does Next, when that's switched
         // on); going back or picking a song cuts over. A jam's guest starts the next
         // song where the host is in it, a little past its start.
-        self.audio.send(if self.handoff && (from.is_zero() || self.jam.guest()) { AudioCmd::Handoff } else { AudioCmd::Stop });
+        let stop_cmd = if self.handoff && (from.is_zero() || self.jam.guest()) {
+            AudioCmd::Handoff
+        } else if !from.is_zero() {
+            AudioCmd::StopAt(from)
+        } else {
+            AudioCmd::Stop
+        };
+        self.audio.send(stop_cmd);
         self.audio.send(AudioCmd::Warm);
         self.buffering = true;
         self.seek_drag = None;

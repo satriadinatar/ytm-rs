@@ -18,8 +18,11 @@ use openh264::formats::YUVSource;
 use crate::audio::AudioStatus;
 use crate::innertube::{VideoSource, VideoStream};
 
-/// Frames kept ready: under half a second, about 30 MB at 720p.
+/// Frames kept ready for VOD: under half a second, about 30 MB at 720p.
 const READY: usize = 12;
+/// Larger frame cushion for live HLS streams (~400 ms at 60 fps, ~800 ms at 30 fps) to
+/// absorb segment-boundary decode jitter cleanly without stuttering.
+const LIVE_READY: usize = 24;
 /// Decoded this far behind the clock, a frame isn't worth converting: it would never show.
 const LATE: f64 = 0.05;
 /// The clock this far before what's waiting to show is a seek back.
@@ -528,13 +531,13 @@ impl LiveSink {
     pub fn push(&self, pts: f64, image: egui::ColorImage) {
         let mut frames = self.shared.frames.lock().unwrap();
         // Bound memory gently without discarding fresh upcoming frames during a live segment.
-        while frames.len() >= READY * 3 {
+        while frames.len() >= LIVE_READY * 2 {
             frames.pop_front();
         }
         frames.push_back(Frame { pts, image });
     }
 
-    /// Wait until the frame queue drops below `READY` (or `max_wait` elapses).
+    /// Wait until the frame queue drops below `LIVE_READY` (or `max_wait` elapses).
     /// Returns `false` if playback was stopped.
     pub fn wait_room(&self, max_wait: Duration) -> bool {
         let deadline = std::time::Instant::now() + max_wait;
@@ -543,7 +546,7 @@ impl LiveSink {
                 return false;
             }
             let frames = self.shared.frames.lock().unwrap();
-            if frames.len() < READY {
+            if frames.len() < LIVE_READY {
                 return true;
             }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -721,15 +724,60 @@ impl Ord for Pts {
 
 /// The picture in `colors`. Not openh264's own `write_rgba8`, which takes every stream for
 /// full range and BT.601: on YouTube's that lifts black to grey.
+/// Processes 2x2 YUV420 blocks so chroma coefficients are computed once per 4 pixels.
 fn to_image(yuv: &openh264::decoder::DecodedYUV, colors: Colors) -> egui::ColorImage {
     let (w, h) = yuv.dimensions();
     let (ys, us, vs) = yuv.strides();
     let (y, u, v) = (yuv.y(), yuv.u(), yuv.v());
     let m = colors.to_rgb();
-    let mut pixels = Vec::with_capacity(w * h);
-    for row in 0..h {
-        let (yr, ur, vr) = (&y[row * ys..], &u[row / 2 * us..], &v[row / 2 * vs..]);
-        pixels.extend((0..w).map(|x| m.rgb(yr[x] as i32, ur[x / 2], vr[x / 2])));
+    let mut pixels = vec![egui::Color32::BLACK; w * h];
+    let clamp = |x: i32| (x >> 16).clamp(0, 255) as u8;
+    let pairs_x = w / 2;
+    let pairs_y = h / 2;
+    for py in 0..pairs_y {
+        let row0 = py * 2;
+        let row1 = row0 + 1;
+        let yr0 = &y[row0 * ys..];
+        let yr1 = &y[row1 * ys..];
+        let ur = &u[py * us..];
+        let vr = &v[py * vs..];
+        let out0 = row0 * w;
+        let out1 = row1 * w;
+        for px in 0..pairs_x {
+            let uu = ur[px] as i32 - 128;
+            let vv = vr[px] as i32 - 128;
+            let cr = m.rv * vv;
+            let cg = m.gu * uu + m.gv * vv;
+            let cb = m.bu * uu;
+            let x0 = px * 2;
+            let x1 = x0 + 1;
+
+            let l00 = (yr0[x0] as i32 - m.black) * m.y + 32768;
+            let l01 = (yr0[x1] as i32 - m.black) * m.y + 32768;
+            let l10 = (yr1[x0] as i32 - m.black) * m.y + 32768;
+            let l11 = (yr1[x1] as i32 - m.black) * m.y + 32768;
+
+            pixels[out0 + x0] = egui::Color32::from_rgb(clamp(l00 + cr), clamp(l00 - cg), clamp(l00 + cb));
+            pixels[out0 + x1] = egui::Color32::from_rgb(clamp(l01 + cr), clamp(l01 - cg), clamp(l01 + cb));
+            pixels[out1 + x0] = egui::Color32::from_rgb(clamp(l10 + cr), clamp(l10 - cg), clamp(l10 + cb));
+            pixels[out1 + x1] = egui::Color32::from_rgb(clamp(l11 + cr), clamp(l11 - cg), clamp(l11 + cb));
+        }
+        if w % 2 == 1 {
+            let x = w - 1;
+            let c = x / 2;
+            pixels[out0 + x] = m.rgb(yr0[x] as i32, ur[c], vr[c]);
+            pixels[out1 + x] = m.rgb(yr1[x] as i32, ur[c], vr[c]);
+        }
+    }
+    if h % 2 == 1 {
+        let row = h - 1;
+        let yr = &y[row * ys..];
+        let ur = &u[(row / 2) * us..];
+        let vr = &v[(row / 2) * vs..];
+        let out = row * w;
+        for x in 0..w {
+            pixels[out + x] = m.rgb(yr[x] as i32, ur[x / 2], vr[x / 2]);
+        }
     }
     egui::ColorImage { size: [w, h], source_size: egui::vec2(w as f32, h as f32), pixels }
 }

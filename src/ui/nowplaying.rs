@@ -2247,7 +2247,9 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
                 bg.set_live(art);
             }
         }
-        if app.ambient_light {
+        let now = ctx.input(|i| i.time);
+        if app.ambient_light && (app.glow.is_none() || now - app.video_glow_at > 0.10) {
+            app.video_glow_at = now;
             let colors = crate::video::glow_colors(&frame.image);
             match &mut app.glow {
                 Some(glow) => glow.target = colors,
@@ -2261,7 +2263,6 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
         }
         // Where its own black bars are, for filling the screen: a few times a second, the
         // picture widening as brighter frames show more of it.
-        let now = ctx.input(|i| i.time);
         if app.video_fill && app.video_full && now - app.video_content_at > 0.5 {
             app.video_content_at = now;
             if let Some(seen) = crate::video::content_uv(&frame.image) {

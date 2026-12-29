@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use openh264::OpenH264API;
 use openh264::decoder::{Decoder as H264Decoder, DecoderConfig, Flush};
 use symphonia::core::audio::SampleBuffer;
@@ -74,7 +74,7 @@ impl Iterator for LiveAudioSource {
         if self.stop.load(Ordering::Relaxed) {
             return None;
         }
-        match self.rx.recv_timeout(Duration::from_millis(25)) {
+        match self.rx.try_recv() {
             Ok((pts, chunk)) if !chunk.is_empty() => {
                 if let Some(p) = pts {
                     self.chunk_pts = p;
@@ -86,13 +86,12 @@ impl Iterator for LiveAudioSource {
                 self.clock.publish(self.chunk_pts);
                 Some(self.buf[0])
             }
-            Ok(_) | Err(RecvTimeoutError::Timeout) => {
-                // Brief silence while the next live segment finishes downloading so rodio
-                // doesn't prematurely end the stream on a momentary network jitter.
+            Ok(_) | Err(TryRecvError::Empty) => {
+                // Non-blocking silence on underrun: never stall the real-time audio callback.
                 self.clock.set_underrun(true);
                 if self.stop.load(Ordering::Relaxed) { None } else { Some(0.0) }
             }
-            Err(RecvTimeoutError::Disconnected) => None,
+            Err(TryRecvError::Disconnected) => None,
         }
     }
 }
@@ -382,6 +381,19 @@ impl AacState {
     }
 }
 
+/// Non-reference coded slice (`nal_ref_idc == 0`, `nal_unit_type == 1`): nothing later
+/// depends on it, so it can be skipped during live catch-up to cut decode CPU in half.
+fn is_disposable_annex_b_nal(nal: &[u8]) -> bool {
+    let header = if nal.starts_with(&[0, 0, 0, 1]) {
+        nal.get(4)
+    } else if nal.starts_with(&[0, 0, 1]) {
+        nal.get(3)
+    } else {
+        nal.first()
+    };
+    header.is_some_and(|&h| (h & 0x1f) == 1 && ((h >> 5) & 3) == 0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_and_push_h264_segment(
     dec: &mut H264Decoder,
@@ -419,11 +431,18 @@ fn decode_and_push_h264_segment(
         if !alive() || sink.stopped() {
             break;
         }
+        let now = clock.heard_secs(status);
+        let peek_pts = pending_pts.front().copied().unwrap_or(next_pts);
+        if now - peek_pts > 0.35 && is_disposable_annex_b_nal(nal) {
+            if let Some(p) = pending_pts.pop_front() {
+                next_pts = p + step;
+            }
+            continue;
+        }
         if let Ok(Some(yuv)) = dec.decode(nal) {
             let pts = pending_pts.pop_front().unwrap_or(next_pts);
             next_pts = pts + step;
             emitted += 1;
-            let now = clock.heard_secs(status);
             // Skip YUV->RGB conversion if this frame is already behind the heard audio clock
             // so software decoding catches up smoothly instead of turning into a slideshow.
             if now - pts > 0.06 {
@@ -587,7 +606,7 @@ pub async fn start(
     let clock = hub.clock();
     clock.publish(first_media_pts);
 
-    let (tx, rx): (Sender<AudioChunk>, Receiver<AudioChunk>) = bounded(12);
+    let (tx, rx): (Sender<AudioChunk>, Receiver<AudioChunk>) = bounded(16);
     if !first_pcm.is_empty() {
         let _ = tx.send((Some(first_media_pts), first_pcm));
     }
@@ -727,9 +746,9 @@ async fn open_variant(http: &reqwest::Client, variant: &LiveVariant) -> anyhow::
     let playlist = fetch_playlist(http, &variant.url).await?;
     anyhow::ensure!(!playlist.segments.is_empty(), "live HLS playlist has no segments");
 
-    // Start near the live edge with a 2-segment cushion when available so playback doesn't
-    // underrun immediately on first frame.
-    let start_idx = playlist.segments.len().saturating_sub(3);
+    // Start near the live edge with a 3-segment cushion when available so playback doesn't
+    // underrun on initial jitter.
+    let start_idx = playlist.segments.len().saturating_sub(4);
     let (mut first_seq, first_dur, first_url) = playlist.segments[start_idx].clone();
 
     let (first_adts, first_audio_pts, last_audio_seq, pending_audio, pending) = if let Some(aurl) = &variant.audio_url {
@@ -808,8 +827,10 @@ impl AudioWorker {
     fn run(&mut self, tx: Sender<AudioChunk>) {
         crate::boost_media_thread(true);
         let mut errors = 0u32;
+        type SegFetch = (u64, f64, tokio::task::JoinHandle<anyhow::Result<bytes::Bytes>>);
+        let mut in_flight: Option<SegFetch> = None;
         while self.alive() {
-            if self.pending.is_empty() {
+            if in_flight.is_none() && self.pending.len() <= 1 {
                 match self.handle.block_on(fetch_playlist(&self.http, &self.audio_url)) {
                     Ok(pl) => {
                         errors = 0;
@@ -820,8 +841,8 @@ impl AudioWorker {
                         if pl.ended && self.pending.is_empty() {
                             break;
                         }
-                        if self.pending.len() == before {
-                            self.nap(Duration::from_millis(350));
+                        if self.pending.is_empty() && self.pending.len() == before {
+                            self.nap(Duration::from_millis(300));
                             continue;
                         }
                     }
@@ -837,8 +858,10 @@ impl AudioWorker {
                         } else if errors >= 8 {
                             break;
                         }
-                        self.nap(Duration::from_millis(400));
-                        continue;
+                        if self.pending.is_empty() {
+                            self.nap(Duration::from_millis(350));
+                            continue;
+                        }
                     }
                 }
             }
@@ -846,9 +869,25 @@ impl AudioWorker {
                 let drop = self.pending.len() - 3;
                 self.pending.drain(..drop);
             }
-            let (seq, dur, url) = self.pending.remove(0);
-            self.last_seq = self.last_seq.max(seq);
-            let Ok(bytes) = self.handle.block_on(fetch_segment(&self.http, &url)) else {
+            let (seq, dur, fetch_res) = if let Some((s, d, h)) = in_flight.take() {
+                let r = self.handle.block_on(h).map_err(anyhow::Error::from).and_then(|x| x);
+                (s, d, r)
+            } else {
+                let (s, d, url) = self.pending.remove(0);
+                self.last_seq = self.last_seq.max(s);
+                let r = self.handle.block_on(fetch_segment(&self.http, &url));
+                (s, d, r)
+            };
+            // Pipeline next audio segment download concurrently while we decode & queue this one.
+            if in_flight.is_none() && !self.pending.is_empty() {
+                let (ns, nd, nurl) = self.pending.remove(0);
+                self.last_seq = self.last_seq.max(ns);
+                let http = self.http.clone();
+                let jh = self.handle.spawn(async move { fetch_segment(&http, &nurl).await });
+                in_flight = Some((ns, nd, jh));
+            }
+            let _ = seq;
+            let Ok(bytes) = fetch_res else {
                 self.next_pts += dur;
                 continue;
             };
@@ -866,6 +905,9 @@ impl AudioWorker {
             let mut item = (Some(chunk_pts), pcm);
             while !item.1.is_empty() {
                 if !self.alive() {
+                    if let Some((_, _, h)) = in_flight.take() {
+                        h.abort();
+                    }
                     self.stop.store(true, Ordering::Relaxed);
                     return;
                 }
@@ -873,11 +915,17 @@ impl AudioWorker {
                     Ok(()) => break,
                     Err(crossbeam_channel::SendTimeoutError::Timeout(c)) => item = c,
                     Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
+                        if let Some((_, _, h)) = in_flight.take() {
+                            h.abort();
+                        }
                         self.stop.store(true, Ordering::Relaxed);
                         return;
                     }
                 }
             }
+        }
+        if let Some((_, _, h)) = in_flight.take() {
+            h.abort();
         }
         self.stop.store(true, Ordering::Relaxed);
     }
@@ -924,13 +972,19 @@ impl VideoWorker {
         crate::boost_media_thread(false);
         let mut errors = 0u32;
         let mut prev_seq: Option<u64> = None;
+        type SegFetch = (u64, f64, tokio::task::JoinHandle<anyhow::Result<bytes::Bytes>>);
+        let mut in_flight: Option<SegFetch> = None;
         while self.alive() {
             if self.hub.current().0.is_none() {
                 self.video = None;
+                if let Some((_, _, h)) = in_flight.take() {
+                    h.abort();
+                }
+                self.pending.clear();
                 self.nap(Duration::from_millis(150));
                 continue;
             }
-            if self.pending.is_empty() {
+            if in_flight.is_none() && self.pending.len() <= 1 {
                 match self.handle.block_on(fetch_playlist(&self.http, &self.media_url)) {
                     Ok(pl) => {
                         errors = 0;
@@ -941,8 +995,8 @@ impl VideoWorker {
                         if pl.ended && self.pending.is_empty() {
                             break;
                         }
-                        if self.pending.len() == before {
-                            self.nap(Duration::from_millis(350));
+                        if self.pending.is_empty() && self.pending.len() == before {
+                            self.nap(Duration::from_millis(300));
                             continue;
                         }
                     }
@@ -958,8 +1012,10 @@ impl VideoWorker {
                         } else if errors >= 8 {
                             break;
                         }
-                        self.nap(Duration::from_millis(400));
-                        continue;
+                        if self.pending.is_empty() {
+                            self.nap(Duration::from_millis(350));
+                            continue;
+                        }
                     }
                 }
             }
@@ -969,13 +1025,28 @@ impl VideoWorker {
                 self.pending.drain(..drop);
                 jumped = true;
             }
-            let (seq, dur, url) = self.pending.remove(0);
+            let (seq, dur, fetch_res) = if let Some((s, d, h)) = in_flight.take() {
+                let r = self.handle.block_on(h).map_err(anyhow::Error::from).and_then(|x| x);
+                (s, d, r)
+            } else {
+                let (s, d, url) = self.pending.remove(0);
+                self.last_seq = self.last_seq.max(s);
+                let r = self.handle.block_on(fetch_segment(&self.http, &url));
+                (s, d, r)
+            };
+            // Prefetch next video segment over HTTP in parallel while OpenH264 decodes this one.
+            if in_flight.is_none() && !self.pending.is_empty() {
+                let (ns, nd, nurl) = self.pending.remove(0);
+                self.last_seq = self.last_seq.max(ns);
+                let http = self.http.clone();
+                let jh = self.handle.spawn(async move { fetch_segment(&http, &nurl).await });
+                in_flight = Some((ns, nd, jh));
+            }
             if prev_seq.is_some_and(|p| seq != p + 1) {
                 jumped = true;
             }
             prev_seq = Some(seq);
-            self.last_seq = self.last_seq.max(seq);
-            let Ok(bytes) = self.handle.block_on(fetch_segment(&self.http, &url)) else {
+            let Ok(bytes) = fetch_res else {
                 self.next_pts += dur;
                 continue;
             };
@@ -1021,6 +1092,9 @@ impl VideoWorker {
                 (0, seg_start)
             };
             self.next_pts = if emitted > 0 { end_pts } else { seg_start + dur };
+        }
+        if let Some((_, _, h)) = in_flight.take() {
+            h.abort();
         }
     }
 }
