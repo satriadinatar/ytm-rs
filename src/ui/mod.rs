@@ -1123,6 +1123,8 @@ pub struct App {
     whats_new: Option<String>,
     /// The user picked "Restart to update": install on exit, then relaunch.
     restart_for_update: bool,
+    /// Playback was active when requesting a restart/update: resume automatically on open.
+    resume_after_update: bool,
     /// Settings › Network: the saved proxy setting (`proxy::active()` is this run's),
     /// the mode picked on the page, the custom address being typed, its error, and
     /// the last connection test (`Some(None)` while one runs).
@@ -1613,6 +1615,7 @@ impl App {
                 (std::env::var_os("YTM_WHATS_NEW").is_some() || last.is_some_and(|v| crate::update::newer(&current, &v))).then_some(current)
             },
             restart_for_update: false,
+            resume_after_update: false,
             proxy_saved: crate::proxy::active().clone(),
             proxy_mode: crate::proxy::active().clone(),
             proxy_url: match crate::proxy::active() {
@@ -1803,7 +1806,7 @@ impl App {
         // only searches; YTM_PAGE opens a page; YTM_NOWPLAYING opens the overlay.
         if let Some(s) = get(SESSION_KEY).filter(|_| std::env::var_os("YTM_SMOKE").is_none()) {
             app.restore_session(&s);
-            app.resume_on_open_pending = app.resume_on_open && app.resume_at.is_some();
+            app.resume_on_open_pending = (app.resume_on_open || crate::update::resumed_after_update()) && app.resume_at.is_some();
         }
         let smoke = std::env::var("YTM_SMOKE").ok().filter(|q| !q.is_empty());
         if let Some(ids) = smoke.as_deref().and_then(|q| q.strip_prefix("id:")) {
@@ -3291,15 +3294,15 @@ impl eframe::App for App {
             crate::shader::destroy_glass(gl);
         }
         // A downloaded update installs as the app closes (and relaunches it when the
-        // user asked to restart).
+        // user asked to restart, resuming playback if it was active).
         let update_ready = self.updater.as_ref().is_some_and(|u| matches!(u.state(), crate::update::State::Ready { .. }));
         if let Some(u) = &self.updater
             && (self.restart_for_update || self.auto_update || (self.restart_app && update_ready))
         {
-            u.install(self.restart_for_update || self.restart_app);
+            u.install(self.restart_for_update || self.restart_app, self.resume_after_update);
         }
         if self.restart_app && !update_ready {
-            relaunch();
+            relaunch(self.resume_after_update);
         }
     }
 }
@@ -3567,10 +3570,14 @@ fn frame_pace(raw: &egui::RawInput, full_rate: bool) {
 }
 
 /// Start this exe again once this process has saved and exited.
-fn relaunch() {
+fn relaunch(resume: bool) {
     let Ok(exe) = std::env::current_exe() else { return };
-    log::info!("restarting");
-    crate::update::start_after_exit(&exe);
+    log::info!("restarting (resume={resume})");
+    if resume {
+        crate::update::start_after_exit_with_args(&exe, &[crate::update::RESUME_FLAG]);
+    } else {
+        crate::update::start_after_exit(&exe);
+    }
 }
 
 /// The last unfiltered Home feed, shown at launch until the new one arrives.
@@ -3658,6 +3665,15 @@ struct Session {
     /// Title of that list, so "Playing from" still has a name before it's opened again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_title: Option<String>,
+    /// Active YouTube video `(video_id, is_live)` so update restarts restore Watch / Miniplayer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    yt_playing: Option<(String, bool)>,
+    /// Open YouTube Watch page video ID (`None`: browsing / floating miniplayer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    yt_watching: Option<String>,
+    /// Whether the user was on `Page::YouTube` before exit/update.
+    #[serde(default)]
+    yt_page: bool,
 }
 
 /// When the sleep timer pauses: at a moment (the audio thread pauses then, see

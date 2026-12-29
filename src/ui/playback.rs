@@ -480,14 +480,31 @@ impl App {
         self.queue.restore_mixed(s.mixed);
         let shown = s.playing_as.clone().unwrap_or_else(|| track.clone());
         self.playing_as = s.playing_as.map(|song| PlayingAs { generation: self.generation, listed: track.id.clone(), song });
-        let dur = shown.duration.map_or(s.duration_ms, |d| d as u64 * 1000);
+        self.yt_playing = s.yt_playing;
+        let is_yt = self.is_youtube_playing(&track.id);
+        let is_live = self.is_live_playing(&track.id);
+        let pos_ms = if is_live { 0 } else { s.position_ms };
+        let dur = if is_live { 0 } else { shown.duration.map_or(s.duration_ms, |d| d as u64 * 1000) };
         self.audio.status.duration_ms.store(dur, Ordering::Relaxed);
-        self.audio.status.position_ms.store(s.position_ms, Ordering::Relaxed);
-        self.resume_at = Some(Duration::from_millis(s.position_ms));
+        self.audio.status.position_ms.store(pos_ms, Ordering::Relaxed);
+        self.resume_at = Some(Duration::from_millis(pos_ms));
         self.listened_at = s.listened_at;
+        if s.yt_page || s.yt_watching.is_some() {
+            self.page = super::Page::YouTube;
+        }
+        if is_yt {
+            self.choose_video(true);
+            if let Some(vid) = s.yt_watching.filter(|v| v == &track.id) {
+                self.yt.open_watch(&vid, &self.backend);
+            } else {
+                self.yt.prepare_watch_metadata(&track.id, &self.backend);
+            }
+        }
         self.request_art();
         self.show_in_media(&shown);
-        self.want_lyrics(shown);
+        if !is_yt {
+            self.want_lyrics(shown);
+        }
         self.request_heatmap();
     }
 
@@ -619,12 +636,15 @@ impl App {
             index,
             unshuffled: self.queue.saved_order(),
             mixed: self.queue.saved_mixed(),
-            position_ms: self.audio.status.position().as_millis() as u64,
+            position_ms: self.resume_at.unwrap_or_else(|| self.audio.status.position()).as_millis() as u64,
             duration_ms: self.audio.status.duration_ms.load(Ordering::Relaxed),
             listened_at: if self.playing() { crate::unix_secs() } else { self.listened_at },
             playing_as: self.playing_as().cloned(),
             list: self.queue_list.clone(),
             source_title: self.queue_source.as_ref().and_then(|s| self.source_label_and_name(s)).map(|(_, name)| name),
+            yt_playing: self.yt_playing.clone(),
+            yt_watching: self.yt.watching.clone(),
+            yt_page: self.page == super::Page::YouTube,
         })
         .ok()
     }

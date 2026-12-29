@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::backend;
 
-use super::{App, dev_var, notes, updatable};
+use super::{App, dev_var, updatable};
 
 impl App {
     pub(super) fn set_discord_enabled(&mut self, enabled: bool) {
@@ -392,9 +392,10 @@ impl App {
         }
         let Some(u) = self.updater.clone() else { return };
         // After a check GitHub turned down for its rate limit (a manual one too), again when the limit ends.
+        // Otherwise check 8s after launch and every 30 minutes so rolling dev builds appear promptly.
         let next = match u.state() {
             State::RateLimited { until } => now + until.saturating_duration_since(std::time::Instant::now()).as_secs_f64(),
-            _ => self.update_checked.map_or(8.0, |t| t + 6.0 * 3600.0),
+            _ => self.update_checked.map_or(8.0, |t| t + 30.0 * 60.0),
         };
         let due = now >= next && !matches!(u.state(), State::Ready { .. });
         let enabled = self.auto_update && updatable() && dev_var("YTM_BACKGROUND").is_none_or(|_| dev_var("YTM_UPDATE_FORCE").is_some() || dev_var("YTM_UPDATE_FEED").is_some());
@@ -405,18 +406,14 @@ impl App {
             // An idle app doesn't repaint on its own: wake up when the next check is due.
             ctx.request_repaint_after(Duration::from_secs_f64((next - now).max(0.5) + 0.1));
         }
-        match u.state() {
-            State::Ready { version, .. } if !self.update_announced => {
-                self.update_announced = true;
-                self.notes_dialog = Some(notes::NotesDialog { version, ready: true });
-            }
-            // A packaged copy (.deb, .rpm, Arch, Flatpak): once per version, not every launch (the sidebar keeps saying so).
-            State::Available { version, .. } if !self.update_announced && self.update_seen.as_ref() != Some(&version) => {
-                self.update_announced = true;
-                self.update_seen = Some(version.clone());
-                self.notes_dialog = Some(notes::NotesDialog { version, ready: true });
-            }
-            _ => {}
+        // Keep update notifications non-intrusive: the top bar Update pill and sidebar card
+        // let the user apply with 1 click whenever they're ready (no modal popup over playback).
+        if let State::Available { version, .. } = u.state()
+            && !self.update_announced
+            && self.update_seen.as_ref() != Some(&version)
+        {
+            self.update_announced = true;
+            self.update_seen = Some(version);
         }
     }
 
@@ -436,14 +433,17 @@ impl App {
         }
     }
 
-    /// Close the app so the downloaded update installs, then relaunch it.
+    /// Close the app so the downloaded update installs, then relaunch it (resuming
+    /// playback automatically if something was playing).
     pub(super) fn restart_to_update(&mut self, ctx: &egui::Context) {
+        self.resume_after_update = self.playing() || self.buffering;
         self.restart_for_update = true;
         self.quit(ctx);
     }
 
     /// Close and start again, e.g. so a new proxy setting takes effect.
     pub(super) fn restart(&mut self, ctx: &egui::Context) {
+        self.resume_after_update = self.playing() || self.buffering;
         self.restart_app = true;
         self.quit(ctx);
     }

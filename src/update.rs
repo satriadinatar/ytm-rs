@@ -68,11 +68,15 @@ const ALL_RELEASES: &str = "https://api.github.com/repos/grapedjuice/ytm-rs/rele
 const BY_TAG: &str = "https://api.github.com/repos/grapedjuice/ytm-rs/releases/tags/v";
 pub const RELEASES: &str = "https://github.com/satriadinatar/ytm-rs/releases";
 
-/// This fork's Windows builds: one prerelease whose `ytm-rs.exe` is replaced by each
-/// new build, so the file's hash, not a version number, says whether it's a new one.
-const FORK_BUILD: &str = "https://api.github.com/repos/satriadinatar/ytm-rs/releases/tags/local-build";
-/// The exe's name, both as that release's asset and as the download.
+/// This fork's rolling dev release (`dev-release.yml`): updated automatically on every
+/// push to `dev`, so the asset's SHA-256 hash (not a SemVer bump) decides when a newer
+/// build is available.
+const FORK_BUILD: &str = "https://api.github.com/repos/satriadinatar/ytm-rs/releases/tags/dev-latest";
+/// The Windows exe's name, both as that release's asset and as the download.
 const FORK_ASSET: &str = "ytm-rs.exe";
+/// One-shot flag passed to a relaunched process so it automatically resumes playback
+/// after a "Restart to update" even when the global "Resume on open" setting is off.
+pub const RESUME_FLAG: &str = "--resume-after-update";
 
 /// The first argument of the staged helper (see [`apply_main`]).
 const APPLY_FLAG: &str = "--apply-update";
@@ -376,6 +380,12 @@ pub fn clean_portable() {
     }
 }
 
+/// True when this process was started by an in-app "Restart to update" while playback
+/// was active, so the new version resumes automatically from the saved position.
+pub fn resumed_after_update() -> bool {
+    std::env::args_os().skip(1).any(|a| a == RESUME_FLAG)
+}
+
 /// A relaunch (`--after=<pid>`) waits for the copy that started it to exit, so the two
 /// never run at once. Before anything else, even the single-instance handoff.
 pub fn wait_for_predecessor() {
@@ -450,7 +460,8 @@ pub fn apply_main() -> bool {
         return false;
     }
     #[cfg(windows)]
-    if let [pid, installer, dir, scope, relaunch] = &args[1..] {
+    if let [pid, installer, dir, scope, relaunch, rest @ ..] = &args[1..] {
+        let resume = rest.first().is_some_and(|a| a == "1");
         wait_for_exit(pid.to_str().and_then(|p| p.parse().ok()).unwrap_or(0));
         let installer = Path::new(installer);
         let updates = installer.parent().unwrap_or(Path::new("."));
@@ -478,7 +489,11 @@ pub fn apply_main() -> bool {
         // After this helper exits, so the next launch can delete it.
         let exe = Path::new(dir).join("ytm-rs.exe");
         if relaunch == "1" && exe.exists() {
-            start_after_exit(&exe);
+            if resume {
+                start_after_exit_with_args(&exe, &[RESUME_FLAG]);
+            } else {
+                start_after_exit(&exe);
+            }
         }
     }
     true
@@ -704,8 +719,8 @@ impl Updater {
 
     async fn run(&self, nightly: bool) -> anyhow::Result<State> {
         let http = client()?;
-        // On Windows this fork updates from its own build, whatever the channel.
-        if cfg!(windows) {
+        // On Windows and Linux this fork updates from its own rolling `dev-latest` release.
+        if cfg!(windows) || cfg!(target_os = "linux") {
             return self.run_fork(&http).await;
         }
         // The list, on stable too: GitHub's latest release is the one copies before 2.0.3
@@ -806,28 +821,42 @@ impl Updater {
         Ok(State::Ready { version, installer: ready })
     }
 
-    /// Download the fork's build if it isn't the exe that's running.
+    /// Download the fork's `dev-latest` build if it differs from the running binary.
     async fn run_fork(&self, http: &reqwest::Client) -> anyhow::Result<State> {
         let feed = std::env::var("YTM_UPDATE_FEED").unwrap_or_else(|_| FORK_BUILD.to_owned());
         let release: serde_json::Value = github_api(http, &feed).await?.json().await?;
-        let Some((url, sum)) = fork_asset(&release) else {
-            log::info!("update: the fork's release has no {FORK_ASSET} with a SHA-256 yet");
+        let want = fork_asset_name();
+        let Some((url, sum)) = fork_asset_named(&release, want) else {
+            log::info!("update: the fork's release has no {want} with a SHA-256 yet");
             return Ok(State::UpToDate);
         };
-        if file_sha256(&std::env::current_exe()?)? == sum {
-            log::info!("update: this is the fork's latest build");
-            return Ok(State::UpToDate);
-        }
-        let version = format!("{}+{}", build_version(), sum.get(..7).unwrap_or(&sum));
+        let version = fork_release_version(&release, &sum);
         if let Some(body) = release["body"].as_str() {
             self.notes.lock().unwrap().insert(version.clone(), Some(body.to_owned()));
         }
+        // Packaged Linux installs (.deb, .rpm, Arch pacman) can't self-replace: compare
+        // the release commit SHA against this build's version and notify if newer.
+        if cfg!(target_os = "linux") && packaged() {
+            if let Some(sha) = fork_release_sha(&release)
+                && build_version().ends_with(&format!("-dev.{sha}"))
+            {
+                log::info!("update: packaged fork build {version} is current");
+                return Ok(State::UpToDate);
+            }
+            return Ok(State::Available { version, url });
+        }
+        let current_exe = std::env::current_exe()?;
+        let cur_sum = file_sha256(&current_exe)?;
+        if cfg!(windows) && cur_sum == sum {
+            log::info!("update: this is the fork's latest build");
+            return Ok(State::UpToDate);
+        }
         std::fs::create_dir_all(&self.dir)?;
-        let path = self.dir.join(FORK_ASSET);
+        let path = self.dir.join(want);
         if file_sha256(&path).ok().as_deref() != Some(sum.as_str()) {
-            log::info!("update: downloading {version}");
+            log::info!("update: downloading {version} ({want})");
             self.set(State::Downloading { version: version.clone(), percent: 0 });
-            let mut resp = http.get(url).send().await?.error_for_status()?;
+            let mut resp = http.get(&url).send().await?.error_for_status()?;
             let size = resp.content_length().unwrap_or(0);
             let part = path.with_extension("part");
             let mut file = std::io::BufWriter::new(std::fs::File::create(&part)?);
@@ -846,42 +875,58 @@ impl Updater {
             let got = file_sha256(&part)?;
             if got != sum {
                 let _ = std::fs::remove_file(&part);
-                anyhow::bail!("{FORK_ASSET}'s SHA-256 is {got}, not {sum}");
+                anyhow::bail!("{want}'s SHA-256 is {got}, not {sum}");
             }
             std::fs::rename(&part, &path)?;
         }
-        log::info!("update: {version} ready at {}", path.display());
-        Ok(State::Ready { version, installer: path })
+        let ready = if cfg!(windows) {
+            path
+        } else {
+            let unpacked = self.dir.join(format!("ytm-rs-fork-{}", sum.get(..12).unwrap_or(&sum)));
+            let bin = unzip_exe(&path, &unpacked)?;
+            if file_sha256(&bin)? == cur_sum {
+                log::info!("update: this Linux copy already matches the fork's latest build");
+                return Ok(State::UpToDate);
+            }
+            bin
+        };
+        log::info!("update: {version} ready at {}", ready.display());
+        Ok(State::Ready { version, installer: ready })
     }
 
     /// Run the downloaded installer silently once this process has exited, then
-    /// (if `relaunch`) start the updated app.
-    pub fn install(&self, relaunch: bool) {
+    /// (if `relaunch`) start the updated app (passing `--resume-after-update` when
+    /// `resume` is true so playback resumes automatically at the saved position).
+    pub fn install(&self, relaunch: bool, resume: bool) {
         let State::Ready { installer, .. } = self.state() else { return };
         // An AppImage's binary is in its image, gone once it exits: the image file is
         // what's replaced and started again.
         let exe = appimage_file().unwrap_or_else(|| std::env::current_exe().unwrap_or_default());
-        if !self.apply(&installer, &exe, relaunch) && relaunch {
+        if !self.apply(&installer, &exe, relaunch, resume) && relaunch {
             // Nothing changed: start this version again.
-            start_after_exit(&exe);
+            if resume {
+                start_after_exit_with_args(&exe, &[RESUME_FLAG]);
+            } else {
+                start_after_exit(&exe);
+            }
         }
     }
 
     /// Replace the app (and start it after, if `relaunch`); false if it couldn't be.
     #[cfg(unix)]
-    fn apply(&self, installer: &Path, exe: &Path, relaunch: bool) -> bool {
+    fn apply(&self, installer: &Path, exe: &Path, relaunch: bool, resume: bool) -> bool {
         #[cfg(target_os = "macos")]
         if let (Some(new), Some(app)) = (bundle_of(installer), bundle_of(exe)) {
-            return replace_bundle(new, app, relaunch);
+            return replace_bundle(new, app, relaunch, resume);
         }
-        replace_binary(installer, exe, relaunch)
+        replace_binary(installer, exe, relaunch, resume)
     }
 
     #[cfg(windows)]
-    fn apply(&self, installer: &Path, exe: &Path, relaunch: bool) -> bool {
+    fn apply(&self, installer: &Path, exe: &Path, relaunch: bool, resume: bool) -> bool {
         // A downloaded exe (the portable build, or the fork's build) goes in place of this one.
         if portable_dir().is_some() || installer.file_name().is_some_and(|n| n == FORK_ASSET) {
-            return swap_exe(installer, exe, relaunch);
+            return swap_exe(installer, exe, relaunch, resume);
         }
         // Update the copy that's running, where it is (an all-users install asks for
         // admin rights).
@@ -890,7 +935,13 @@ impl Updater {
         // A copy of this exe runs it, as this one can't be replaced while it runs.
         let helper = self.dir.join(HELPER);
         let mut cmd = Command::new(&helper);
-        cmd.arg(APPLY_FLAG).arg(std::process::id().to_string()).arg(installer).arg(dir).arg(scope).arg(if relaunch { "1" } else { "0" });
+        cmd.arg(APPLY_FLAG)
+            .arg(std::process::id().to_string())
+            .arg(installer)
+            .arg(dir)
+            .arg(scope)
+            .arg(if relaunch { "1" } else { "0" })
+            .arg(if resume { "1" } else { "0" });
         if std::env::var_os("YTM_UPDATE_DRYRUN").is_some() {
             log::info!("update (dry run): {cmd:?}");
             return true;
@@ -938,7 +989,7 @@ fn all_users(dir: &Path) -> bool {
 /// is copied beside it first, so the exe is only ever renamed: never missing or half
 /// written.
 #[cfg(windows)]
-fn swap_exe(new: &Path, exe: &Path, relaunch: bool) -> bool {
+fn swap_exe(new: &Path, exe: &Path, relaunch: bool, resume: bool) -> bool {
     let (old, next) = (exe.with_extension("exe.old"), exe.with_extension("exe.new"));
     if std::env::var_os("YTM_UPDATE_DRYRUN").is_some() {
         log::info!("update (dry run): {} aside to {}, {} in its place", exe.display(), old.display(), new.display());
@@ -963,7 +1014,11 @@ fn swap_exe(new: &Path, exe: &Path, relaunch: bool) -> bool {
     }
     log::info!("update: replaced {}", exe.display());
     if relaunch {
-        start_after_exit(exe);
+        if resume {
+            start_after_exit_with_args(exe, &[RESUME_FLAG]);
+        } else {
+            start_after_exit(exe);
+        }
     }
     true
 }
@@ -971,7 +1026,7 @@ fn swap_exe(new: &Path, exe: &Path, relaunch: bool) -> bool {
 /// Linux: rename the new binary over this one. The running process keeps its copy
 /// open until it exits; the next launch runs the new one.
 #[cfg(unix)]
-fn replace_binary(new: &Path, exe: &Path, relaunch: bool) -> bool {
+fn replace_binary(new: &Path, exe: &Path, relaunch: bool, resume: bool) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let tmp = exe.with_file_name(".ytm-rs.new");
     if std::env::var_os("YTM_UPDATE_DRYRUN").is_some() {
@@ -988,7 +1043,11 @@ fn replace_binary(new: &Path, exe: &Path, relaunch: bool) -> bool {
     }
     log::info!("update: replaced {}", exe.display());
     if relaunch {
-        start_after_exit(exe);
+        if resume {
+            start_after_exit_with_args(exe, &[RESUME_FLAG]);
+        } else {
+            start_after_exit(exe);
+        }
     }
     true
 }
@@ -997,7 +1056,7 @@ fn replace_binary(new: &Path, exe: &Path, relaunch: bool) -> bool {
 /// too. A running app's bundle can be moved; this process keeps running from the old
 /// one until it exits.
 #[cfg(target_os = "macos")]
-fn replace_bundle(new: &Path, app: &Path, relaunch: bool) -> bool {
+fn replace_bundle(new: &Path, app: &Path, relaunch: bool, resume: bool) -> bool {
     let parent = app.parent().unwrap_or(Path::new("/"));
     let (tmp, old) = (parent.join(".ytm-rs.app.new"), parent.join(".ytm-rs.app.old"));
     if std::env::var_os("YTM_UPDATE_DRYRUN").is_some() {
@@ -1027,7 +1086,12 @@ fn replace_bundle(new: &Path, app: &Path, relaunch: bool) -> bool {
     let _ = std::fs::remove_dir_all(&old);
     log::info!("update: replaced {}", app.display());
     if relaunch {
-        start_after_exit(&app.join("Contents/MacOS/ytm-rs"));
+        let exe = app.join("Contents/MacOS/ytm-rs");
+        if resume {
+            start_after_exit_with_args(&exe, &[RESUME_FLAG]);
+        } else {
+            start_after_exit(&exe);
+        }
     }
     true
 }
@@ -1079,11 +1143,46 @@ fn unzip_exe(zip: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     Ok(exe)
 }
 
-/// The download URL and SHA-256 of the exe in the fork's release. Without a hash
+/// Asset filename this copy looks for inside the fork's `dev-latest` release.
+fn fork_asset_name() -> &'static str {
+    if cfg!(windows) {
+        FORK_ASSET
+    } else if pacman() {
+        "ytm-rs-dev-latest-arch-x86_64.pkg.tar.zst"
+    } else if deb() {
+        "ytm-rs-dev-latest-linux-amd64.deb"
+    } else if rpm() {
+        "ytm-rs-dev-latest-linux-x86_64.rpm"
+    } else if Path::new("/etc/arch-release").exists() {
+        "ytm-rs-portable-dev-latest-arch-x86_64.tar.gz"
+    } else {
+        "ytm-rs-portable-dev-latest-linux-x86_64.tar.gz"
+    }
+}
+
+/// Extract the short commit SHA from `dev-release.yml`'s title (`Dev Build (dev-latest - <sha>)`).
+fn fork_release_sha(release: &serde_json::Value) -> Option<&str> {
+    let name = release["name"].as_str()?;
+    let sha = name.rsplit_once(" - ")?.1.trim_end_matches(')').trim();
+    (sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit())).then_some(sha)
+}
+
+/// Human-friendly version label for a fork `dev-latest` release.
+fn fork_release_version(release: &serde_json::Value, sum: &str) -> String {
+    let suffix = fork_release_sha(release).unwrap_or_else(|| sum.get(..7).unwrap_or(sum));
+    format!("{}+{suffix}", env!("CARGO_PKG_VERSION"))
+}
+
+/// The download URL and SHA-256 of `asset_name` in the fork's release. Without a hash
 /// there's nothing to check the download against, so it isn't offered.
-fn fork_asset(release: &serde_json::Value) -> Option<(String, String)> {
-    let asset = release["assets"].as_array()?.iter().find(|a| a["name"] == FORK_ASSET)?;
+fn fork_asset_named(release: &serde_json::Value, asset_name: &str) -> Option<(String, String)> {
+    let asset = release["assets"].as_array()?.iter().find(|a| a["name"] == asset_name)?;
     Some((asset["browser_download_url"].as_str()?.to_owned(), asset_sha256(asset)?))
+}
+
+#[cfg(test)]
+fn fork_asset(release: &serde_json::Value) -> Option<(String, String)> {
+    fork_asset_named(release, FORK_ASSET)
 }
 
 /// A release asset's SHA-256 as GitHub's API gives it (`"digest": "sha256:<hex>"`), in
@@ -1190,10 +1289,16 @@ mod tests {
 
     #[test]
     fn the_forks_exe_needs_a_hash() {
-        let release = |digest| json!({ "assets": [{ "name": "build.json" }, { "name": "ytm-rs.exe", "browser_download_url": "u", "digest": digest }] });
+        let release = |digest| json!({
+            "name": "Dev Build (dev-latest - 6565254)",
+            "assets": [{ "name": "build.json" }, { "name": "ytm-rs.exe", "browser_download_url": "u", "digest": digest }]
+        });
         assert_eq!(fork_asset(&release(json!("sha256:AB"))), Some(("u".to_owned(), "ab".to_owned())));
         assert_eq!(fork_asset(&release(json!(null))), None);
         assert_eq!(fork_asset(&json!({ "assets": [] })), None);
+        assert_eq!(super::fork_release_sha(&release(json!("sha256:AB"))), Some("6565254"));
+        assert!(super::fork_release_version(&release(json!("sha256:AB")), "abcdef1234").ends_with("+6565254"));
+        assert!(super::fork_release_version(&json!({ "name": "Other" }), "abcdef1234").ends_with("+abcdef1"));
     }
 
     #[test]

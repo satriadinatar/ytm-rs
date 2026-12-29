@@ -1513,17 +1513,53 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
             }
         }
 
+        let mut trigger_update = false;
+        let mut open_update_notes: Option<String> = None;
+        let mut open_update_settings = false;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(super::titlebar::right_gap(ui.ctx(), ui.max_rect(), 20.0));
             if !in_notch {
                 let (r, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
                 account_button(app, ui, r, resp, 18.0);
             }
+            match app.updater.as_ref().map(|u| u.state()) {
+                Some(crate::update::State::Ready { version, .. }) => {
+                    ui.add_space(8.0);
+                    let resp = widgets::pill(ui, crate::tr!("window-update-btn"), Some(icon::SPARKLES), true)
+                        .on_hover_text(crate::tr!("window-update-resume-tip", version = version.as_str()));
+                    if resp.clicked() {
+                        trigger_update = true;
+                    }
+                }
+                Some(crate::update::State::Downloading { percent, .. }) => {
+                    ui.add_space(8.0);
+                    let lbl = crate::tr!("window-updating-pct", percent = percent);
+                    if widgets::pill(ui, &lbl, None, false).clicked() {
+                        open_update_settings = true;
+                    }
+                }
+                Some(crate::update::State::Available { version, .. }) => {
+                    ui.add_space(8.0);
+                    let resp = widgets::pill(ui, crate::tr!("window-update-btn"), Some(icon::SPARKLES), true)
+                        .on_hover_text(crate::tr!("window-release-available", version = version.as_str()));
+                    if resp.clicked() {
+                        open_update_notes = Some(version);
+                    }
+                }
+                _ => {}
+            }
             if app.loading {
                 ui.add_space(10.0);
                 widgets::loader(ui);
             }
         });
+        if trigger_update {
+            app.restart_to_update(ui.ctx());
+        } else if let Some(version) = open_update_notes {
+            app.notes_dialog = Some(super::notes::NotesDialog { version, ready: true });
+        } else if open_update_settings {
+            app.settings_open = true;
+        }
         back.rect
     }).inner
 }

@@ -1,6 +1,9 @@
 ### App interface.
 
 window-update-ready = Update ready
+window-update-btn = Update
+window-updating-pct = Updating { $percent }%
+window-update-resume-tip = Restart to update to { $version } and resume playback
 
 ui-off = Off
 ui-none = None
